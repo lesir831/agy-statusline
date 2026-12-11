@@ -150,7 +150,16 @@ export function install(options = {}) {
   };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+function isDirectExecution(metaFilename) {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(metaFilename);
+  } catch {
+    return path.resolve(process.argv[1]) === metaFilename;
+  }
+}
+
+const isMain = isDirectExecution(__filename);
 if (isMain) {
   try {
     const initConfig = process.argv.includes('--init-config');
