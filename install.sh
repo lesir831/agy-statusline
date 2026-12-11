@@ -2,8 +2,8 @@
 # One-command installer & updater for agy-statusline (macOS & major Linux distros).
 #
 # Remote install / update:
-#   curl -fsSL https://raw.githubusercontent.com/lesir831/agy-statusline/main/install.sh | sh
-#   wget -qO- https://raw.githubusercontent.com/lesir831/agy-statusline/main/install.sh | sh
+#   curl -fsSL https://s.lesir.cc/agy-statusline | sh
+#   wget -qO- https://s.lesir.cc/agy-statusline | sh
 #
 # Local repo install:
 #   ./install.sh

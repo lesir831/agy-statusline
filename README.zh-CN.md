@@ -49,13 +49,13 @@
 ### 远程一键安装 / 更新
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lesir831/agy-statusline/main/install.sh | sh
+curl -fsSL https://s.lesir.cc/agy-statusline | sh
 ```
 
 或使用 `wget`：
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/lesir831/agy-statusline/main/install.sh | sh
+wget -qO- https://s.lesir.cc/agy-statusline | sh
 ```
 
 > 重复执行同一条命令即可原地拉取最新更新（默认安装到 `~/.local/share/agy-statusline`）。即使极简容器/服务器未安装 `git`，脚本也会自动回退为 `tar.gz` 压缩包下载安装。
@@ -72,7 +72,7 @@ cd agy-statusline
 
 ```sh
 # 自定义安装目录或分支/标签
-curl -fsSL https://raw.githubusercontent.com/lesir831/agy-statusline/main/install.sh | sh -s -- --dir ~/tools/agy-statusline --ref main
+curl -fsSL https://s.lesir.cc/agy-statusline | sh -s -- --dir ~/tools/agy-statusline --ref main
 
 # 同时生成可选用户覆盖配置文件
 ./install.sh --init-config

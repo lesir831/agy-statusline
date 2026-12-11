@@ -49,13 +49,13 @@ Works out of the box on **macOS**, **Ubuntu / Debian**, **Fedora / RHEL / CentOS
 ### One-command install or update
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lesir831/agy-statusline/main/install.sh | sh
+curl -fsSL https://s.lesir.cc/agy-statusline | sh
 ```
 
 Or with `wget`:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/lesir831/agy-statusline/main/install.sh | sh
+wget -qO- https://s.lesir.cc/agy-statusline | sh
 ```
 
 > Re-running the same command updates an existing installation in place (`~/.local/share/agy-statusline` by default). Falls back automatically to tarball download when `git` is not installed.
@@ -72,7 +72,7 @@ cd agy-statusline
 
 ```sh
 # Custom install directory or branch/tag
-curl -fsSL https://raw.githubusercontent.com/lesir831/agy-statusline/main/install.sh | sh -s -- --dir ~/tools/agy-statusline --ref main
+curl -fsSL https://s.lesir.cc/agy-statusline | sh -s -- --dir ~/tools/agy-statusline --ref main
 
 # Also generate an optional user override config file
 ./install.sh --init-config
