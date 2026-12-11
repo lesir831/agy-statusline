@@ -18,7 +18,6 @@
     "statusline",
     "cli",
     "tui",
-    "hud",
     "ttft",
     "terminal"
   ],

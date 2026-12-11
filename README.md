@@ -34,7 +34,7 @@ Zero vertical pipe (`│`) clutter. Balanced Knuth-Plass-style multi-row wrappin
 
 ## Features
 
-- **Zero Dependencies & Zero Config**: Pure Node.js built-ins only (`node:*`). Out-of-the-box defaults require no config file, no OAuth/Keychain access, no external network calls, and no update-check pings.
+- **Zero Dependencies & Zero Config**: Built strictly on Node.js built-ins (`node:*`). Works out of the box with sensible defaults and zero external network calls.
 - **Live `tok/s` & `TTFT` Telemetry**: Combines a real-time `agent_state` state machine, sub-millisecond tail parsing of `cli.log` SSE first-chunk timestamps, and `transcript.jsonl` cold-start fallback for accurate decode throughput (`tok/s`) and Time-To-First-Token (`TTFT`).
 - **Balanced Auto-Wrap & Edge Justification**: Dynamic-programming line breaking minimizes row count and avoids lonely trailing orphan items; every multi-item row aligns flush from left edge to right edge based on `agy`'s live `terminal_width`.
 - **Accurate Terminal Width Engine**: Strips CSI/OSC/DCS/ESC ANSI sequences and measures grapheme clusters via `Intl.Segmenter` — accurately handling Nerd Font BMP & Supplementary PUA surrogate pairs, CJK/fullwidth characters, and Emoji/VS16 sequences.
