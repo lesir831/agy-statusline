@@ -1,0 +1,37 @@
+{
+  "theme": {
+    "primary": "green",
+    "secondary": "gray",
+    "warning": "yellow",
+    "critical": "red"
+  },
+  "display": {
+    "singleLine": true,
+    "autoWrap": true,
+    "justify": true,
+    "separator": "space",
+    "wrapMargin": 2,
+    "colorDepth": 256,
+    "unicode": true,
+    "useNerdFonts": true,
+    "showCurrentDir": true,
+    "showGitBranch": true,
+    "showModel": true,
+    "showMode": true,
+    "showSubagents": true,
+    "showPlan": false,
+    "showUsername": false,
+    "showTokenBar": true,
+    "showContext": true,
+    "showProgressBars": false,
+    "showSpeed": true,
+    "showTtft": true,
+    "showQuota": true,
+    "showCost": false,
+    "quotaWindows": ["3p-5h", "gemini-5h"]
+  },
+  "thresholds": {
+    "warning": 0.7,
+    "critical": 0.9
+  }
+}

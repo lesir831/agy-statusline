@@ -1,0 +1,52 @@
+#!/bin/sh
+# Lightweight POSIX launcher for agy-statusline.
+# Resolves Node.js across macOS and major Linux distros/version managers even under
+# minimal sh PATH, then execs bin/agy-statusline.js with zero extra process overhead.
+
+SCRIPT_PATH="$0"
+if [ -L "$SCRIPT_PATH" ]; then
+  LINK_TARGET=$(readlink "$SCRIPT_PATH" 2>/dev/null || true)
+  case "$LINK_TARGET" in
+    /*) SCRIPT_PATH="$LINK_TARGET" ;;
+    ?*) SCRIPT_PATH="$(dirname "$SCRIPT_PATH")/$LINK_TARGET" ;;
+  esac
+fi
+BASE_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" 2>/dev/null && pwd)
+ENTRY="$BASE_DIR/bin/agy-statusline.js"
+
+NODE_BIN=""
+if command -v node >/dev/null 2>&1; then
+  NODE_BIN=$(command -v node)
+else
+  for candidate in \
+    /opt/homebrew/bin/node \
+    /usr/local/bin/node \
+    /usr/bin/node \
+    /snap/bin/node \
+    "$HOME/.volta/bin/node" \
+    "$HOME/.asdf/shims/node" \
+    "$HOME/.local/share/mise/shims/node" \
+    "$HOME/.local/share/rtx/shims/node" \
+    "$HOME/.local/share/fnm/aliases/default/bin/node" \
+    "$HOME/.fnm/aliases/default/bin/node"
+  do
+    if [ -x "$candidate" ]; then
+      NODE_BIN="$candidate"
+      break
+    fi
+  done
+
+  if [ -z "$NODE_BIN" ] && [ -d "$HOME/.nvm/versions/node" ]; then
+    for nvm_node in "$HOME"/.nvm/versions/node/*/bin/node; do
+      if [ -x "$nvm_node" ]; then
+        NODE_BIN="$nvm_node"
+      fi
+    done
+  fi
+fi
+
+if [ -z "$NODE_BIN" ] || [ ! -f "$ENTRY" ]; then
+  exit 0
+fi
+
+exec "$NODE_BIN" "$ENTRY" "$@"

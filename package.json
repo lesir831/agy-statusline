@@ -1,0 +1,50 @@
+{
+  "name": "agy-statusline",
+  "version": "1.0.0",
+  "description": "Pure-native, zero-dependency statusline for Antigravity CLI (agy) with live tok/s, TTFT, native quota, and balanced full-width auto-wrap",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/lesir831/agy-statusline#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lesir831/agy-statusline.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lesir831/agy-statusline/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "agy",
+    "statusline",
+    "cli",
+    "tui",
+    "hud",
+    "ttft",
+    "terminal"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "agy-statusline": "./bin/agy-statusline.js"
+  },
+  "files": [
+    "run",
+    "install.sh",
+    "uninstall.sh",
+    "bin/",
+    "src/",
+    "scripts/",
+    "config.default.json",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "install:agy": "node scripts/install.mjs",
+    "uninstall:agy": "node scripts/uninstall.mjs",
+    "preview": "node bin/agy-statusline.js --preview"
+  },
+  "dependencies": {}
+}
