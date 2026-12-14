@@ -44,6 +44,21 @@ describe('readRecentSseTimestamps & findMatchingSseMs', () => {
     const match = findMatchingSseMs(timestamps, timestamps[0] - 500, timestamps[0] + 100);
     assert.equal(match, timestamps[0]);
     assert.equal(findMatchingSseMs(timestamps, timestamps[1] + 5000, timestamps[1] + 6000), null);
+
+    // On retry (multiple SSE hits in the same request window), pick the LATEST timestamp <= endMs
+    const retryMatch = findMatchingSseMs(timestamps, timestamps[0] - 500, timestamps[1] + 500);
+    assert.equal(retryMatch, timestamps[1]);
+
+    // Whole-second truncated endMs (e.g. 19:43:14.000) covers [19:43:14.000, 19:43:14.999],
+    // so an SSE at 19:43:14.071 is preferred over an earlier step's SSE at 19:43:01.459.
+    const prevStepSse = new Date(2026, 11, 14, 19, 43, 1, 459).getTime();
+    const curStepStart = new Date(2026, 11, 14, 19, 43, 1, 0).getTime();
+    const curStepEndTrunc = new Date(2026, 11, 14, 19, 43, 14, 0).getTime();
+    const curStepSse = new Date(2026, 11, 14, 19, 43, 14, 71).getTime();
+    assert.equal(
+      findMatchingSseMs([prevStepSse, curStepSse], curStepStart, curStepEndTrunc),
+      curStepSse,
+    );
   });
 
   it('handles backward and forward year rollover across Dec 31 / Jan 1 boundary', () => {
@@ -282,6 +297,11 @@ describe('getPerformanceMetrics', () => {
     // Duration < 300ms -> rejected (null)
     assert.equal(computeStepSpeed(50, 0, 100, 250), null);
 
+    // Known firstMs with decodeMs < 300ms (e.g. whole-second truncation noise) MUST return null
+    // and NEVER fall back to TTFT-diluted totalMs (619 / 7.5s = 82.5 tok/s).
+    assert.equal(computeStepSpeed(619, 0, 7659, 7500), null);
+    assert.equal(computeStepSpeed(327, 0, 4047, 4200), null);
+
     // Explicit TTFT outside [50, 180000] and speed outside (0, 2000] are rejected
     const outOfBounds = getPerformanceMetrics(
       { ttft_ms: 20, speed: 5000 },
@@ -296,6 +316,155 @@ describe('getPerformanceMetrics', () => {
       { cacheDir: null, sseTimestamps: [] },
     );
     assert.deepEqual(tooSlowTtft, { speed: null, ttftMs: null });
+  });
+
+  it('isolates per-step tok/s & TTFT across multi-step working turns without TTFT/tool dilution or stagnant decay', () => {
+    const cacheDir = path.join(tmpDir, 'cache-multistep');
+    const t0 = 1_797_248_000_000;
+
+    // Step 1 starts at t0, first SSE at t0 + 10_000ms (TTFT = 10s), finishes at t0 + 14_000ms with 800 tokens (decode = 4s -> 200 tok/s)
+    const s1Sse = t0 + 10_000;
+    const s1End = t0 + 14_000;
+
+    // Tick 1: enters working
+    getPerformanceMetrics(
+      { conversation_id: 'multi-step', agent_state: 'working', context_window: { total_output_tokens: 10_000 } },
+      null,
+      { cacheDir, now: t0, sseTimestamps: [] },
+    );
+
+    // Tick 2: Step 1 finishes while agent_state stays 'working' (tool starts immediately)
+    const step1Transcript = {
+      lastPlannerStep: {
+        stepIndex: 10,
+        startMs: t0,
+        endMs: s1End,
+        outputTokens: 800,
+        hasNextStep: true,
+      },
+    };
+    const m1 = getPerformanceMetrics(
+      { conversation_id: 'multi-step', agent_state: 'working', context_window: { total_output_tokens: 10_800 } },
+      step1Transcript,
+      { cacheDir, now: s1End, sseTimestamps: [s1Sse] },
+    );
+    assert.equal(m1.ttftMs, 10_000);
+    assert.ok(Math.abs(m1.speed - 200) < 1e-6, `expected ~200 tok/s for step 1, got ${m1.speed}`);
+
+    // Tick 3: 8 seconds later, tool ran & Step 2 is waiting for TTFT — total_output_tokens hasn't changed -> speed MUST NOT decay!
+    const mWait = getPerformanceMetrics(
+      { conversation_id: 'multi-step', agent_state: 'working', context_window: { total_output_tokens: 10_800 } },
+      step1Transcript,
+      { cacheDir, now: s1End + 8_000, sseTimestamps: [s1Sse] },
+    );
+    assert.ok(Math.abs(mWait.speed - 200) < 1e-6, `speed decayed during wait: ${mWait.speed}`);
+
+    // Tick 4: Step 2 started at s1End + 3_000 (after 3s tool), SSE at +7_000ms (TTFT = 7s), finished at +15_000ms with 1800 tokens (decode = 8s -> 225 tok/s)
+    const s2Start = s1End + 3_000;
+    const s2Sse = s2Start + 7_000;
+    const s2End = s2Start + 15_000;
+    const step2Transcript = {
+      lastPlannerStep: {
+        stepIndex: 12,
+        startMs: s2Start,
+        endMs: s2End,
+        outputTokens: 1800,
+        hasNextStep: true,
+      },
+    };
+    const m2 = getPerformanceMetrics(
+      { conversation_id: 'multi-step', agent_state: 'working', context_window: { total_output_tokens: 12_600 } },
+      step2Transcript,
+      { cacheDir, now: s2End, sseTimestamps: [s1Sse, s2Sse] },
+    );
+    assert.equal(m2.ttftMs, 7_000, `expected fresh step 2 TTFT 7000ms, got ${m2.ttftMs}`);
+    assert.ok(Math.abs(m2.speed - 225) < 1e-6, `expected ~225 tok/s for step 2, got ${m2.speed}`);
+  });
+
+  it('tracks multi-tool PLANNER_RESPONSE endMs through last GENERIC tool call and walks back recentPlannerSteps on cold-start', () => {
+    const cacheDir = path.join(tmpDir, 'cache-multitool');
+    const transcriptPath = path.join(tmpDir, 'multitool-transcript.jsonl');
+
+    const s1Start = new Date(2026, 11, 14, 19, 40, 18, 0);
+    const s1Sse = new Date(2026, 11, 14, 19, 40, 25, 793).getTime(); // TTFT = 7.793s
+    const s1Tool1 = new Date(2026, 11, 14, 19, 40, 30, 0);
+    const s1Tool2 = new Date(2026, 11, 14, 19, 40, 37, 0);
+    const s1Tool3 = new Date(2026, 11, 14, 19, 40, 47, 0); // decode = ~21.7s -> ~197 tok/s
+
+    const s2Start = new Date(2026, 11, 14, 19, 40, 48, 0);
+    const s2Sse = new Date(2026, 11, 14, 19, 40, 52, 460).getTime(); // TTFT = 4.46s
+    const s2Tool1 = new Date(2026, 11, 14, 19, 40, 52, 0); // same whole second as s2Sse -> sub-second!
+
+    fs.writeFileSync(transcriptPath, [
+      JSON.stringify({
+        step_index: 422,
+        type: 'PLANNER_RESPONSE',
+        created_at: s1Start.toISOString(),
+        output_tokens: 4268,
+        tool_calls: [{ name: 'edit_file' }, { name: 'edit_file' }, { name: 'write_file' }],
+      }),
+      JSON.stringify({ step_index: 423, type: 'GENERIC', created_at: s1Tool1.toISOString() }),
+      JSON.stringify({ step_index: 424, type: 'GENERIC', created_at: s1Tool2.toISOString() }),
+      JSON.stringify({ step_index: 425, type: 'GENERIC', created_at: s1Tool3.toISOString() }),
+      JSON.stringify({
+        step_index: 426,
+        type: 'PLANNER_RESPONSE',
+        created_at: s2Start.toISOString(),
+        output_tokens: 128,
+        tool_calls: [{ name: 'run_command' }],
+      }),
+      JSON.stringify({ step_index: 427, type: 'GENERIC', created_at: s2Tool1.toISOString() }),
+    ].join('\n') + '\n', 'utf8');
+
+    const parsed = parseTranscript(transcriptPath, { now: s2Tool1.getTime() + 5000 });
+    assert.equal(parsed.recentPlannerSteps.length, 2);
+    // Multi-tool step 422 advanced through all 3 GENERIC entries to s1Tool3 (NOT truncated at s1Tool1)
+    assert.equal(parsed.recentPlannerSteps[0].stepIndex, 422);
+    assert.equal(parsed.recentPlannerSteps[0].endMs, s1Tool3.getTime());
+    assert.equal(parsed.lastPlannerStep.stepIndex, 426);
+
+    // Cold-start on tick #1 takes newest TTFT from step 426 (4.46s) and walks back to step 422 for clean speed (~197 tok/s)
+    const cold = getPerformanceMetrics(
+      { conversation_id: 'multitool-cold', agent_state: 'idle' },
+      parsed,
+      { cacheDir, now: s2Tool1.getTime() + 5000, sseTimestamps: [s1Sse, s2Sse] },
+    );
+    assert.equal(cold.ttftMs, 4460);
+    assert.ok(cold.speed > 180 && cold.speed < 215, `expected ~197 tok/s from step 422, got ${cold.speed}`);
+
+    // Mid-tool cold-start: an open tool-calling step whose GENERIC hasn't been written yet
+    // must NOT use transcript mtime (which includes tool runtime) to dilute tok/s.
+    const s3Start = new Date(2026, 11, 14, 19, 41, 0, 0);
+    const s3Sse = new Date(2026, 11, 14, 19, 41, 3, 721).getTime();
+    const s3MtimeDuringTool = new Date(2026, 11, 14, 19, 41, 15, 0).getTime(); // 11.3s later during slow tool!
+    const midToolTranscript = {
+      lastPlannerStep: {
+        stepIndex: 468,
+        startMs: s3Start.getTime(),
+        endMs: s3MtimeDuringTool,
+        outputTokens: 701,
+        hasNextStep: false,
+        hasTools: true,
+      },
+      recentPlannerSteps: [
+        parsed.recentPlannerSteps[0],
+        {
+          stepIndex: 468,
+          startMs: s3Start.getTime(),
+          endMs: s3MtimeDuringTool,
+          outputTokens: 701,
+          hasNextStep: false,
+          hasTools: true,
+        },
+      ],
+    };
+    const midTool = getPerformanceMetrics(
+      { conversation_id: 'mid-tool-cold', agent_state: 'idle' },
+      midToolTranscript,
+      { cacheDir, now: s3MtimeDuringTool + 100, sseTimestamps: [s1Sse, s2Sse, s3Sse] },
+    );
+    assert.equal(midTool.ttftMs, 3721);
+    assert.ok(midTool.speed > 180 && midTool.speed < 215, `expected ~197 tok/s (not mtime-diluted 62 tok/s), got ${midTool.speed}`);
   });
 });
 

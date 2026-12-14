@@ -93,6 +93,7 @@ export function parseTranscript(transcriptPath, options = {}) {
     maxHistoricalCache: 0,
     imageExhausted: null,
     lastPlannerStep: null,
+    recentPlannerSteps: [],
     totalApiDurationMs: 0,
     rawContent: '',
   };
@@ -115,6 +116,15 @@ export function parseTranscript(transcriptPath, options = {}) {
   let totalApiDurationMs = 0;
   let pendingPlanner = null;
   let lastPlannerStep = null;
+  const recentPlannerSteps = [];
+
+  const recordCompletedStep = (stepObj) => {
+    lastPlannerStep = stepObj;
+    recentPlannerSteps.push(stepObj);
+    if (recentPlannerSteps.length > 5) {
+      recentPlannerSteps.shift();
+    }
+  };
 
   for (const line of rawContent.split('\n')) {
     if (!line.trim()) continue;
@@ -134,24 +144,36 @@ export function parseTranscript(transcriptPath, options = {}) {
     const entryTimeMs = Number.isFinite(parsedTime) ? parsedTime : null;
 
     if (entry.type === 'PLANNER_RESPONSE') {
-      if (pendingPlanner && entryTimeMs !== null && entryTimeMs >= pendingPlanner.startMs) {
-        const dur = entryTimeMs - pendingPlanner.startMs;
-        if (dur <= MAX_STEP_DURATION_MS) {
-          pendingPlanner.endMs = entryTimeMs;
-          pendingPlanner.hasNextStep = true;
-          if (pendingPlanner.outputTokens > 0) {
-            totalApiDurationMs += dur;
-            lastPlannerStep = pendingPlanner;
+      if (pendingPlanner && entryTimeMs !== null) {
+        if (pendingPlanner.endMs === null && entryTimeMs >= pendingPlanner.startMs) {
+          const dur = entryTimeMs - pendingPlanner.startMs;
+          if (dur <= MAX_STEP_DURATION_MS) {
+            pendingPlanner.endMs = entryTimeMs;
+            pendingPlanner.hasNextStep = true;
           }
+        }
+        if (pendingPlanner.outputTokens > 0 && pendingPlanner.endMs !== null) {
+          totalApiDurationMs += (pendingPlanner.endMs - pendingPlanner.startMs);
+          recordCompletedStep({
+            stepIndex: pendingPlanner.stepIndex,
+            startMs: pendingPlanner.startMs,
+            endMs: pendingPlanner.endMs,
+            outputTokens: pendingPlanner.outputTokens,
+            hasNextStep: pendingPlanner.hasNextStep,
+            hasTools: pendingPlanner.expectedTools > 0,
+          });
         }
       }
 
       if (entry.status !== 'ERROR' && entryTimeMs !== null) {
+        const expectedTools = Array.isArray(entry.tool_calls) ? entry.tool_calls.length : 0;
         pendingPlanner = {
           stepIndex: Number.isFinite(entry.step_index) ? entry.step_index : 0,
           startMs: entryTimeMs,
           endMs: null,
           outputTokens: extractOutputTokens(entry),
+          expectedTools,
+          seenTools: 0,
           hasNextStep: false,
         };
       } else {
@@ -163,15 +185,54 @@ export function parseTranscript(transcriptPath, options = {}) {
         if (dur <= MAX_STEP_DURATION_MS) {
           pendingPlanner.endMs = entryTimeMs;
           pendingPlanner.hasNextStep = true;
-          if (pendingPlanner.outputTokens > 0) {
-            totalApiDurationMs += dur;
-            lastPlannerStep = pendingPlanner;
+          pendingPlanner.seenTools += 1;
+        }
+        // When a PLANNER_RESPONSE emits multiple parallel tool calls, AGY streams each
+        // tool call incrementally into the transcript; keep advancing endMs through the
+        // last tool call of that planner step before closing it.
+        const moreToolsExpected =
+          entry.type === 'GENERIC' &&
+          pendingPlanner.expectedTools > 1 &&
+          pendingPlanner.seenTools < pendingPlanner.expectedTools;
+        if (!moreToolsExpected) {
+          if (pendingPlanner.outputTokens > 0 && pendingPlanner.endMs !== null) {
+            totalApiDurationMs += (pendingPlanner.endMs - pendingPlanner.startMs);
+            recordCompletedStep({
+              stepIndex: pendingPlanner.stepIndex,
+              startMs: pendingPlanner.startMs,
+              endMs: pendingPlanner.endMs,
+              outputTokens: pendingPlanner.outputTokens,
+              hasNextStep: true,
+              hasTools: pendingPlanner.expectedTools > 0,
+            });
+          }
+          pendingPlanner = null;
+        }
+      } else {
+        if (pendingPlanner.outputTokens > 0) {
+          if (pendingPlanner.endMs !== null) {
+            totalApiDurationMs += (pendingPlanner.endMs - pendingPlanner.startMs);
+            recordCompletedStep({
+              stepIndex: pendingPlanner.stepIndex,
+              startMs: pendingPlanner.startMs,
+              endMs: pendingPlanner.endMs,
+              outputTokens: pendingPlanner.outputTokens,
+              hasNextStep: pendingPlanner.hasNextStep,
+              hasTools: pendingPlanner.expectedTools > 0,
+            });
+          } else if (!lastPlannerStep) {
+            recordCompletedStep({
+              stepIndex: pendingPlanner.stepIndex,
+              startMs: pendingPlanner.startMs,
+              endMs: null,
+              outputTokens: pendingPlanner.outputTokens,
+              hasNextStep: false,
+              hasTools: pendingPlanner.expectedTools > 0,
+            });
           }
         }
-      } else if (pendingPlanner.outputTokens > 0 && !lastPlannerStep) {
-        lastPlannerStep = pendingPlanner;
+        pendingPlanner = null;
       }
-      pendingPlanner = null;
     }
 
     const contextWindow = findContextWindow(entry);
@@ -234,17 +295,28 @@ export function parseTranscript(transcriptPath, options = {}) {
   }
 
   if (pendingPlanner && pendingPlanner.outputTokens > 0 && pendingPlanner.startMs !== null) {
-    try {
-      const stat = fs.statSync(transcriptPath);
-      const mtimeMs = Math.round(stat.mtimeMs);
-      if (mtimeMs >= pendingPlanner.startMs && (mtimeMs - pendingPlanner.startMs) <= MAX_STEP_DURATION_MS) {
-        pendingPlanner.endMs = mtimeMs;
-        totalApiDurationMs += (mtimeMs - pendingPlanner.startMs);
+    if (pendingPlanner.endMs === null) {
+      try {
+        const stat = fs.statSync(transcriptPath);
+        const mtimeMs = Math.round(stat.mtimeMs);
+        if (mtimeMs >= pendingPlanner.startMs && (mtimeMs - pendingPlanner.startMs) <= MAX_STEP_DURATION_MS) {
+          pendingPlanner.endMs = mtimeMs;
+          totalApiDurationMs += (mtimeMs - pendingPlanner.startMs);
+        }
+      } catch {
+        // Ignore stat failure
       }
-    } catch {
-      // Ignore stat failure
+    } else {
+      totalApiDurationMs += (pendingPlanner.endMs - pendingPlanner.startMs);
     }
-    lastPlannerStep = pendingPlanner;
+    recordCompletedStep({
+      stepIndex: pendingPlanner.stepIndex,
+      startMs: pendingPlanner.startMs,
+      endMs: pendingPlanner.endMs,
+      outputTokens: pendingPlanner.outputTokens,
+      hasNextStep: pendingPlanner.hasNextStep,
+      hasTools: pendingPlanner.expectedTools > 0,
+    });
   }
 
   return {
@@ -253,6 +325,7 @@ export function parseTranscript(transcriptPath, options = {}) {
     maxHistoricalCache,
     imageExhausted,
     lastPlannerStep,
+    recentPlannerSteps,
     totalApiDurationMs,
     rawContent,
   };

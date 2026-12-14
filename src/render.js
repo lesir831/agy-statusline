@@ -5,6 +5,7 @@ import { resolveTheme } from './theme.js';
 import {
   simplifyModelName,
   formatTokens,
+  formatWindowSize,
   formatDuration,
   formatSpeedValue,
   formatTtft,
@@ -15,6 +16,194 @@ import {
 
 const DEFAULT_WARN_THRESHOLD = 0.7;
 const DEFAULT_CRIT_THRESHOLD = 0.9;
+
+const STANDARD_CONTEXT_CEILINGS = [
+  64_000,
+  100_000,
+  128_000,
+  131_072,
+  200_000,
+  256_000,
+  262_144,
+  300_000,
+  400_000,
+  500_000,
+  512_000,
+  524_288,
+  600_000,
+  700_000,
+  750_000,
+  800_000,
+  1_000_000,
+  1_048_576,
+  2_000_000,
+  2_097_152,
+];
+
+/**
+ * Parse AGY_CLI_AUTO_COMPACT_OVERRIDE values:
+ *   "700000", "800K", "0.5M", or "80%" (relative to rawWindowSize).
+ * @param {string|undefined|null} raw
+ * @param {number} rawWindowSize
+ * @returns {number|null}
+ */
+export function parseAutoCompactOverride(raw, rawWindowSize = 0) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const pctMatch = /^(\d+(?:\.\d+)?)\s*%$/.exec(trimmed);
+  if (pctMatch) {
+    const pct = Number.parseFloat(pctMatch[1]);
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && rawWindowSize > 0) {
+      return Math.round((rawWindowSize * pct) / 100);
+    }
+    return null;
+  }
+
+  const unitMatch = /^(\d+(?:\.\d+)?)\s*([kKmM])?$/.exec(trimmed);
+  if (!unitMatch) return null;
+  const num = Number.parseFloat(unitMatch[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const unit = (unitMatch[2] || '').toLowerCase();
+  const value = unit === 'm' ? num * 1_000_000 : unit === 'k' ? num * 1_000 : num;
+  const rounded = Math.round(value);
+  return rawWindowSize > 0 ? Math.min(rounded, rawWindowSize) : rounded;
+}
+
+function snapToRawFraction(implied, rawSize, fractions = [0.5, 0.75, 0.8, 0.25]) {
+  if (rawSize <= 0) return null;
+  for (const frac of fractions) {
+    const target = rawSize * frac;
+    if (target >= 10_000 && Math.abs(implied - target) <= target * 0.04) {
+      return Math.round(target);
+    }
+  }
+  return null;
+}
+
+function snapToStandardCeiling(implied, rawSize) {
+  let best = null;
+  let bestRelErr = Infinity;
+  for (const cand of STANDARD_CONTEXT_CEILINGS) {
+    if (rawSize > 0 && cand > rawSize * 1.02) continue;
+    const relErr = Math.abs(implied - cand) / cand;
+    if (relErr <= 0.035 && relErr < bestRelErr) {
+      bestRelErr = relErr;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+/**
+ * Resolve mathematically consistent context window usage `{ used, limit, percent }`.
+ *
+ * Antigravity CLI reports `context_window_size` as the raw model limit (e.g. 1M / 1,048,576)
+ * while aligning `used_percentage` with the model's effective auto-compaction ceiling
+ * (e.g. 512k for Gemini 4 Neon). Naively displaying `total_input_tokens / context_window_size`
+ * alongside `used_percentage` produces contradictory output like `401.1k/1M 78%`.
+ *
+ * Resolution order:
+ *   1. Explicit ceiling field (`auto_compact_threshold`, `compaction_threshold`, etc.)
+ *   2. `AGY_CLI_AUTO_COMPACT_OVERRIDE` environment variable
+ *   3. Consistency check against `used_percentage`:
+ *      - Matches `used / rawSize` -> keep `rawSize`
+ *      - Exceeds `used / rawSize` -> infer effective ceiling (`used / (pct / 100)`) and snap
+ *        to standard ceiling (e.g. 512k), OR detect legacy `(in + out) / rawSize` formula
+ *   4. Fallback to `rawSize`
+ *
+ * @param {Record<string, any>} usage
+ * @param {Record<string, any>} [transcriptUsage={}]
+ * @param {Record<string, string|undefined>} [env=process.env]
+ * @returns {{ used: number, limit: number, percent: number }}
+ */
+export function resolveContextWindow(usage = {}, transcriptUsage = {}, env = process.env) {
+  const safeUsage = usage && typeof usage === 'object' ? usage : {};
+  const safeTranscript = transcriptUsage && typeof transcriptUsage === 'object' ? transcriptUsage : {};
+
+  const totalInput = firstFiniteNumber(safeUsage.total_input_tokens, safeTranscript.total_input_tokens) ?? 0;
+  const totalOutput = firstFiniteNumber(safeUsage.total_output_tokens, safeTranscript.total_output_tokens) ?? 0;
+  const rawSize = firstFiniteNumber(safeUsage.context_window_size, safeTranscript.context_window_size) ?? 0;
+  const reportedPct = firstFiniteNumber(safeUsage.used_percentage, safeTranscript.used_percentage);
+
+  // 1. Explicit effective ceiling field from AGY (if present)
+  const explicitCeiling = firstFiniteNumber(
+    safeUsage.auto_compact_threshold,
+    safeUsage.compaction_threshold,
+    safeUsage.effective_context_window_size,
+    safeUsage.effective_limit,
+    safeTranscript.auto_compact_threshold,
+    safeTranscript.compaction_threshold,
+  );
+  if (explicitCeiling !== undefined && explicitCeiling > 0) {
+    const limit = rawSize > 0 ? Math.min(explicitCeiling, rawSize) : explicitCeiling;
+    const percent = reportedPct !== undefined ? reportedPct : (totalInput / limit) * 100;
+    return { used: totalInput, limit, percent };
+  }
+
+  // 2. User-configured AGY_CLI_AUTO_COMPACT_OVERRIDE env var
+  const envCeiling = parseAutoCompactOverride(env?.AGY_CLI_AUTO_COMPACT_OVERRIDE, rawSize);
+  if (envCeiling !== null && envCeiling > 0) {
+    const percent = reportedPct !== undefined ? reportedPct : (totalInput / envCeiling) * 100;
+    return { used: totalInput, limit: envCeiling, percent };
+  }
+
+  // 3. Reconcile `totalInput`, `rawSize`, and `reportedPct`
+  if (reportedPct !== undefined && reportedPct > 0 && totalInput > 0 && rawSize > 0) {
+    const rawPct = (totalInput / rawSize) * 100;
+    const isConsistentWithRaw =
+      Math.abs(rawPct - reportedPct) <= 1.2 ||
+      (rawPct > 0 && Math.abs(reportedPct - rawPct) / rawPct <= 0.12);
+
+    if (isConsistentWithRaw) {
+      return { used: totalInput, limit: rawSize, percent: reportedPct };
+    }
+
+    if (reportedPct > rawPct * 1.15 && reportedPct - rawPct >= 1.5) {
+      const hasFinePct = reportedPct >= 2 || reportedPct !== Math.round(reportedPct);
+      const impliedLimit = totalInput / (reportedPct / 100);
+
+      // 3a. Exact binary half-window / standard fraction of rawSize (e.g. 50% -> 512k on 1M window)
+      if (hasFinePct && totalInput >= 5_000 && impliedLimit >= 10_000 && impliedLimit < rawSize * 0.95) {
+        const fracSnap = snapToRawFraction(impliedLimit, rawSize, [0.5, 0.75, 0.8, 0.25]);
+        if (fracSnap !== null) {
+          return { used: totalInput, limit: fracSnap, percent: reportedPct };
+        }
+      }
+
+      // 3b. Tight match to legacy AGY formula `used_percentage = (totalInput + totalOutput) / rawSize`
+      if (totalOutput > 0) {
+        const combinedUsed = totalInput + totalOutput;
+        const combinedPct = (combinedUsed / rawSize) * 100;
+        if (Math.abs(combinedPct - reportedPct) <= 0.5) {
+          return { used: combinedUsed, limit: rawSize, percent: reportedPct };
+        }
+      }
+
+      // 3c. Standard known token ceiling (e.g. 200k, 400k, 500k, 512k, 700k, 800k)
+      if (hasFinePct && totalInput >= 5_000 && impliedLimit >= 10_000 && impliedLimit < rawSize * 0.95) {
+        const stdSnap = snapToStandardCeiling(impliedLimit, rawSize);
+        if (stdSnap !== null) {
+          return { used: totalInput, limit: stdSnap, percent: reportedPct };
+        }
+      }
+
+      // 3d. Custom non-standard compaction ceiling (e.g. arbitrary override not in env)
+      if (reportedPct >= 5 && impliedLimit >= 10_000 && impliedLimit < rawSize * 0.95) {
+        const rounded = impliedLimit >= 100_000
+          ? Math.round(impliedLimit / 10_000) * 10_000
+          : Math.round(impliedLimit / 1_000) * 1_000;
+        return { used: totalInput, limit: rounded, percent: reportedPct };
+      }
+    }
+  }
+
+  const fallbackPct = reportedPct !== undefined
+    ? reportedPct
+    : (rawSize > 0 ? (totalInput / rawSize) * 100 : 0);
+  return { used: totalInput, limit: rawSize, percent: fallbackPct };
+}
 
 function firstFiniteNumber(...values) {
   return values.find((v) => typeof v === 'number' && Number.isFinite(v));
@@ -235,9 +424,10 @@ export function renderStatusline({
 
   const totalInput = firstFiniteNumber(usage.total_input_tokens, transcriptUsage.total_input_tokens) ?? 0;
   const totalOutput = firstFiniteNumber(usage.total_output_tokens, transcriptUsage.total_output_tokens) ?? 0;
-  const ctxSize = firstFiniteNumber(usage.context_window_size, transcriptUsage.context_window_size) ?? 0;
-  const ctxPercent = firstFiniteNumber(usage.used_percentage, transcriptUsage.used_percentage)
-    ?? (ctxSize > 0 ? (totalInput / ctxSize) * 100 : 0);
+  const ctxResolved = resolveContextWindow(usage, transcriptUsage);
+  const ctxUsed = ctxResolved.used;
+  const ctxLimit = ctxResolved.limit;
+  const ctxPercent = ctxResolved.percent;
 
   if (showTokenBar) {
     const cacheRead = firstFiniteNumber(
@@ -287,7 +477,7 @@ export function renderStatusline({
         ? colors.yellow
         : colors.cyan;
     const ctxPctStr = `${Math.round(ctxPercent)}%`;
-    const ctxCountStr = `${colors.cyan}${icons.ctx}${colors.text}${formatTokens(totalInput)}${colors.muted}/${formatTokens(ctxSize)}${reset}`;
+    const ctxCountStr = `${colors.cyan}${icons.ctx}${colors.text}${formatTokens(ctxUsed)}${colors.muted}/${formatWindowSize(ctxLimit)}${reset}`;
     const ctxText = showProgressBars
       ? `${ctxCountStr} ${createSlimBar(ctxPercent, ctxStatusColor, 5)} ${ctxStatusColor}${bold}${ctxPctStr}${reset}`
       : `${ctxCountStr} ${ctxStatusColor}${bold}${ctxPctStr}${reset}`;

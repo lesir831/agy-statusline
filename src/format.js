@@ -92,6 +92,32 @@ export function formatTokens(n) {
   return Math.round(n).toString();
 }
 
+const BINARY_WINDOW_LABELS = [
+  [131_072, '128k'],
+  [262_144, '256k'],
+  [524_288, '512k'],
+  [1_048_576, '1M'],
+  [2_097_152, '2M'],
+  [4_194_304, '4M'],
+];
+
+/**
+ * Format a context window capacity cleanly, rendering binary powers of two
+ * (131072 -> "128k", 262144 -> "256k", 524288 -> "512k", 1048576 -> "1M", 2097152 -> "2M")
+ * without awkward decimal artifacts like "524.3k" or "2.1M".
+ * @param {number} n
+ * @returns {string}
+ */
+export function formatWindowSize(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '0';
+  for (const [exact, label] of BINARY_WINDOW_LABELS) {
+    if (Math.abs(n - exact) <= exact * 0.005) {
+      return label;
+    }
+  }
+  return formatTokens(n);
+}
+
 /**
  * Format seconds into compact duration ("3d2h", "12h", "3h25m", "45m", "now").
  * @param {number} secs
