@@ -423,4 +423,119 @@ describe('CLI end-to-end (bin/agy-statusline.js)', () => {
     assert.equal(afterUninst.preserved, 42);
     assert.equal(Object.hasOwn(afterUninst, 'statusLine'), false);
   });
+
+  it('install.sh updates shallow --depth 1 clones across new commits, switches --ref tags, and preserves dirty worktrees', () => {
+    const installSh = path.join(REPO_ROOT, 'install.sh');
+    const workRoot = path.join(rootTmp, 'shallow-update');
+    const bareDir = path.join(workRoot, 'remote.git');
+    const seedDir = path.join(workRoot, 'seed');
+    const targetDir = path.join(workRoot, 'installed');
+    const isoHome = path.join(workRoot, 'agy-home');
+    fs.mkdirSync(workRoot, { recursive: true });
+    fs.mkdirSync(isoHome, { recursive: true });
+    fs.writeFileSync(path.join(isoHome, 'settings.json'), JSON.stringify({ keep: true }, null, 2));
+
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test User',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test User',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+    };
+    const git = (cwd, args) => {
+      const r = spawnSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' });
+      assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+
+    // Prepare local bare remote and seed repo containing minimal runnable statusline tree
+    git(workRoot, ['init', '--bare', '--initial-branch=main', bareDir]);
+    fs.mkdirSync(path.join(seedDir, 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(seedDir, 'scripts'), { recursive: true });
+    git(seedDir, ['init', '--initial-branch=main']);
+    git(seedDir, ['remote', 'add', 'origin', bareDir]);
+
+    fs.writeFileSync(path.join(seedDir, 'run'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(seedDir, 'bin', 'agy-statusline.js'), '#!/usr/bin/env node\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(seedDir, 'scripts', 'install.mjs'),
+      `import fs from 'node:fs';\nimport path from 'node:path';\nconst home = process.env.AGY_HOME;\nconst p = path.join(home, 'settings.json');\nconst s = JSON.parse(fs.readFileSync(p, 'utf8'));\ns.statusLine = { type: 'command', command: path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'run') };\nfs.writeFileSync(p, JSON.stringify(s, null, 2));\n`,
+    );
+
+    // Commit A on main
+    fs.writeFileSync(path.join(seedDir, 'VERSION.txt'), 'commit-A\n');
+    git(seedDir, ['add', '.']);
+    git(seedDir, ['commit', '-m', 'commit A']);
+    const revA = git(seedDir, ['rev-parse', 'HEAD']);
+    git(seedDir, ['push', '-u', 'origin', 'main']);
+
+    const remoteUrl = `file://${bareDir}`;
+    const shEnv = {
+      HOME: process.env.HOME || os.homedir(),
+      PATH: process.env.PATH || '/usr/bin:/bin',
+      AGY_HOME: isoHome,
+    };
+    const runInstall = (extraArgs = []) =>
+      spawnSync('/bin/sh', [installSh, '--repo', remoteUrl, '--dir', targetDir, ...extraArgs], {
+        encoding: 'utf8',
+        env: shEnv,
+        timeout: 15000,
+      });
+
+    // 1. Fresh install performs a genuine --depth 1 shallow clone of commit A
+    const first = runInstall();
+    assert.equal(first.status, 0, `initial install failed: ${first.stderr}`);
+    assert.equal(git(targetDir, ['rev-parse', '--is-shallow-repository']), 'true');
+    assert.equal(git(targetDir, ['rev-parse', 'HEAD']), revA);
+    assert.equal(fs.readFileSync(path.join(targetDir, 'VERSION.txt'), 'utf8'), 'commit-A\n');
+
+    // 2. Remote advances to commit B (tagged v1.0.0) and commit C (no shared ancestor for depth-1 fetch)
+    fs.writeFileSync(path.join(seedDir, 'VERSION.txt'), 'commit-B\n');
+    git(seedDir, ['commit', '-am', 'commit B']);
+    const revB = git(seedDir, ['rev-parse', 'HEAD']);
+    git(seedDir, ['tag', 'v1.0.0']);
+
+    fs.writeFileSync(path.join(seedDir, 'VERSION.txt'), 'commit-C\n');
+    git(seedDir, ['commit', '-am', 'commit C']);
+    const revC = git(seedDir, ['rev-parse', 'HEAD']);
+    git(seedDir, ['push', 'origin', 'main', '--tags']);
+
+    // 3. Re-running install.sh updates shallow checkout from A -> C and prints old -> new short hash
+    const updated = runInstall();
+    assert.equal(updated.status, 0, `update install failed: ${updated.stderr}`);
+    assert.equal(git(targetDir, ['rev-parse', 'HEAD']), revC);
+    assert.equal(fs.readFileSync(path.join(targetDir, 'VERSION.txt'), 'utf8'), 'commit-C\n');
+    assert.match(updated.stdout, new RegExp(`Updated .*\\(${revA.slice(0, 7)} -> ${revC.slice(0, 7)}\\)`));
+
+    // Re-running again when already current reports Already up to date
+    const noop = runInstall();
+    assert.equal(noop.status, 0, `noop install failed: ${noop.stderr}`);
+    assert.match(noop.stdout, new RegExp(`Already up to date \\(${revC.slice(0, 7)}\\)`));
+
+    // 4. --ref v1.0.0 switches cleanly to tag (commit B) and back to --ref main (commit C)
+    const toTag = runInstall(['--ref', 'v1.0.0']);
+    assert.equal(toTag.status, 0, `tag switch failed: ${toTag.stderr}`);
+    assert.equal(git(targetDir, ['rev-parse', 'HEAD']), revB);
+    assert.equal(fs.readFileSync(path.join(targetDir, 'VERSION.txt'), 'utf8'), 'commit-B\n');
+    assert.match(toTag.stdout, /Updated .* to ref 'v1\.0\.0'/);
+
+    const backMain = runInstall(['--ref', 'main']);
+    assert.equal(backMain.status, 0, `branch switch back failed: ${backMain.stderr}`);
+    assert.equal(git(targetDir, ['rev-parse', 'HEAD']), revC);
+    assert.equal(git(targetDir, ['symbolic-ref', '--short', 'HEAD']), 'main');
+
+    // 5. Dirty working tree skips update and preserves local uncommitted edits
+    fs.writeFileSync(path.join(targetDir, 'VERSION.txt'), 'local-dirty-edit\n');
+    fs.writeFileSync(path.join(seedDir, 'VERSION.txt'), 'commit-D\n');
+    git(seedDir, ['commit', '-am', 'commit D']);
+    git(seedDir, ['push', 'origin', 'main']);
+
+    const dirtyRes = runInstall();
+    assert.equal(dirtyRes.status, 0, `dirty install failed: ${dirtyRes.stderr}`);
+    assert.match(dirtyRes.stderr, /Local modifications detected/);
+    assert.equal(git(targetDir, ['rev-parse', 'HEAD']), revC);
+    assert.equal(fs.readFileSync(path.join(targetDir, 'VERSION.txt'), 'utf8'), 'local-dirty-edit\n');
+  });
 });

@@ -264,16 +264,44 @@ install_from_tarball() {
 
 sync_remote_repo() {
   target="$1"
-  repo_url="https://github.com/$REPO.git"
+  case "$REPO" in
+    file://*|http://*|https://*|ssh://*|git@*|/*|./*|../*)
+      repo_url="$REPO"
+      ;;
+    *)
+      repo_url="https://github.com/$REPO.git"
+      ;;
+  esac
 
   if command -v git >/dev/null 2>&1; then
     if [ -d "$target/.git" ]; then
       if [ -n "$(git -C "$target" status --porcelain 2>/dev/null || true)" ]; then
-        warn "Local modifications detected in $target; skipping git pull and using existing checkout."
+        warn "Local modifications detected in $target; skipping git update and using existing checkout."
       else
         say "Updating existing checkout in $target..."
-        git -C "$target" fetch --depth 1 origin "$REF" >/dev/null 2>&1 || true
-        git -C "$target" pull --ff-only >/dev/null 2>&1 || warn "Fast-forward pull skipped; using current checkout."
+        old_rev=$(git -C "$target" rev-parse --short HEAD 2>/dev/null || printf 'unknown')
+        git -C "$target" remote set-url origin "$repo_url" >/dev/null 2>&1 || true
+        if git -C "$target" fetch --depth 1 origin "+refs/heads/$REF:refs/remotes/origin/$REF" >/dev/null 2>&1; then
+          git -C "$target" checkout -f -B "$REF" "refs/remotes/origin/$REF" >/dev/null 2>&1 \
+            || die "Failed to update checkout in $target to branch '$REF'"
+          new_rev=$(git -C "$target" rev-parse --short HEAD 2>/dev/null || printf 'unknown')
+          if [ "$old_rev" = "$new_rev" ]; then
+            say "Already up to date ($new_rev)."
+          else
+            say "Updated $target ($old_rev -> $new_rev)."
+          fi
+        elif git -C "$target" fetch --depth 1 origin "$REF" >/dev/null 2>&1; then
+          git -C "$target" checkout -f --detach FETCH_HEAD >/dev/null 2>&1 \
+            || die "Failed to update checkout in $target to ref '$REF'"
+          new_rev=$(git -C "$target" rev-parse --short HEAD 2>/dev/null || printf 'unknown')
+          if [ "$old_rev" = "$new_rev" ]; then
+            say "Already up to date at ref '$REF' ($new_rev)."
+          else
+            say "Updated $target to ref '$REF' ($old_rev -> $new_rev)."
+          fi
+        else
+          warn "Failed to fetch $REPO ($REF); using current checkout ($old_rev)."
+        fi
       fi
       return 0
     fi
