@@ -1,9 +1,13 @@
-import { describe, it } from 'node:test';
+import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { formatWindowSize } from '../src/format.js';
 import {
   parseAutoCompactOverride,
+  normalizeContextModelKey,
   resolveContextWindow,
   renderStatusline,
 } from '../src/render.js';
@@ -58,6 +62,7 @@ describe('resolveContextWindow & statusline context rendering', () => {
     assert.equal(Math.round(resolved.percent), 78);
 
     const rendered = stripAnsi(renderStatusline({
+      cacheDir: null,
       agyData: {
         cwd: '/workspace/demo',
         terminal_width: 140,
@@ -154,5 +159,113 @@ describe('resolveContextWindow & statusline context rendering', () => {
     );
     assert.equal(legacy.used, 149_318);
     assert.equal(formatWindowSize(legacy.limit), '1M');
+  });
+
+  describe('cold-start 0% sessions & learned per-model ceiling cache', () => {
+    let tmpDir;
+
+    before(() => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-statusline-ctx-'));
+    });
+
+    after(() => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it('normalizes model names/IDs across effort suffixes consistently', () => {
+      assert.equal(normalizeContextModelKey('Gemini 4 Neon (XHigh)', 1_048_576), 'gemini-4-neon@1048576');
+      assert.equal(normalizeContextModelKey('gemini-4-neon-xhigh', 1_048_576), 'gemini-4-neon@1048576');
+      assert.equal(normalizeContextModelKey('Claude Opus 5.5 (High)', 1_048_576), 'claude-opus-5-5@1048576');
+      assert.equal(normalizeContextModelKey('claude-opus-5-5-medium', 1_048_576), 'claude-opus-5-5@1048576');
+      assert.equal(normalizeContextModelKey('Unknown Model', 1_048_576), null);
+    });
+
+    it('renders 0/512k 0% on a brand-new Gemini 4 session with empty cache and stays 512k at 1% without flicker', () => {
+      const emptyCacheDir = path.join(tmpDir, 'cold-cache');
+      const freshRendered = stripAnsi(renderStatusline({
+        cacheDir: emptyCacheDir,
+        agyData: {
+          cwd: '/workspace/demo',
+          terminal_width: 140,
+          model: { display_name: 'Gemini 4 Neon (XHigh)' },
+          context_window: {
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            context_window_size: 1_048_576,
+            used_percentage: 0,
+          },
+        },
+      }));
+      assert.match(freshRendered, /0\/512k 0%/);
+      assert.equal(freshRendered.includes('0/1M'), false);
+
+      // Low-signal 1% turn (4k / 512k = 0.76% -> rounded 1%) must NOT flicker back to 1M
+      const turn1 = resolveContextWindow(
+        {
+          total_input_tokens: 4_000,
+          context_window_size: 1_048_576,
+          used_percentage: 1,
+        },
+        {},
+        { model: 'Gemini 4 Neon (XHigh)', cacheDir: emptyCacheDir, env: {} },
+      );
+      assert.equal(formatWindowSize(turn1.limit), '512k');
+    });
+
+    it('learns per-model ceiling from active sessions and reuses it on future 0% cold starts', () => {
+      const cacheDir = path.join(tmpDir, 'learned-cache');
+
+      // Session 1: Claude Opus 5.5 observes 200k @ 25% on 1M window -> learns 800k
+      const active = resolveContextWindow(
+        {
+          total_input_tokens: 200_000,
+          context_window_size: 1_048_576,
+          used_percentage: 25.0,
+        },
+        {},
+        { model: 'Claude Opus 5.5 (High)', cacheDir, env: {} },
+      );
+      assert.equal(formatWindowSize(active.limit), '800k');
+
+      // Brand-new Session 2 (different effort suffix, 0 tokens, 0%) -> immediately shows 0/800k 0%
+      const coldOpus = stripAnsi(renderStatusline({
+        cacheDir,
+        agyData: {
+          cwd: '/workspace/demo',
+          terminal_width: 140,
+          model: { display_name: 'Claude Opus 5.5 (Medium)' },
+          context_window: {
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            context_window_size: 1_048_576,
+            used_percentage: 0,
+          },
+        },
+      }));
+      assert.match(coldOpus, /0\/800k 0%/);
+
+      // If another model truly uses full 1M (120.4k @ 11.5%), it learns 1M and preserves 0/1M 0%
+      const true1m = resolveContextWindow(
+        {
+          total_input_tokens: 120_400,
+          context_window_size: 1_048_576,
+          used_percentage: 11.5,
+        },
+        {},
+        { model: 'Gemini 4 Neon (XHigh)', cacheDir, env: {} },
+      );
+      assert.equal(formatWindowSize(true1m.limit), '1M');
+
+      const coldAfter1m = resolveContextWindow(
+        {
+          total_input_tokens: 0,
+          context_window_size: 1_048_576,
+          used_percentage: 0,
+        },
+        {},
+        { model: 'Gemini 4 Neon (XHigh)', cacheDir, env: {} },
+      );
+      assert.equal(formatWindowSize(coldAfter1m.limit), '1M');
+    });
   });
 });

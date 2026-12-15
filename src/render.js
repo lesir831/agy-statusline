@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import path from 'node:path';
+import { getCacheDir } from './config.js';
 import { DEFAULT_WRAP_MARGIN, resolveTerminalWidth } from './width.js';
 import { layoutSegments } from './layout.js';
 import { resolveTheme } from './theme.js';
@@ -16,6 +18,9 @@ import {
 
 const DEFAULT_WARN_THRESHOLD = 0.7;
 const DEFAULT_CRIT_THRESHOLD = 0.9;
+const CONTEXT_CEILING_CACHE_FILE = 'context-ceilings.json';
+
+const HALF_WINDOW_1M_MODEL_RE = /^(?:gemini-4(?:[-.]|$)|.*(?:neon|carbon|hydrogen|argon))/;
 
 const STANDARD_CONTEXT_CEILINGS = [
   64_000,
@@ -97,35 +102,143 @@ function snapToStandardCeiling(implied, rawSize) {
 }
 
 /**
+ * Normalize a model display name or ID plus raw context window size into a stable
+ * cache key (e.g. `"Gemini 4 Neon (XHigh)"` + `1048576` -> `"gemini-4-neon@1048576"`).
+ * @param {string|undefined|null} modelName
+ * @param {number} rawSize
+ * @returns {string|null}
+ */
+export function normalizeContextModelKey(modelName, rawSize) {
+  if (typeof modelName !== 'string' || !Number.isFinite(rawSize) || rawSize <= 0) {
+    return null;
+  }
+  let s = modelName.trim().toLowerCase();
+  if (!s || s === 'unknown model' || s === 'unknown') return null;
+  s = s.replace(/\([^)]*\)/g, ' ');
+  s = s.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  s = s.replace(/-(?:xhigh|high|medium|med|low|minimal|thinking|xh|h|m|l)$/g, '');
+  s = s.replace(/^-+|-+$/g, '');
+  if (!s) return null;
+  return `${s}@${Math.round(rawSize)}`;
+}
+
+function getContextCeilingCachePath(cacheDir) {
+  if (cacheDir === null) return null;
+  const dir = typeof cacheDir === 'string' && cacheDir ? cacheDir : getCacheDir();
+  return path.join(dir, CONTEXT_CEILING_CACHE_FILE);
+}
+
+function readCachedContextCeiling(modelKey, rawSize, cacheDir) {
+  if (!modelKey) return null;
+  const filePath = getContextCeilingCachePath(cacheDir);
+  if (!filePath) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const entry = parsed && typeof parsed === 'object' ? parsed[modelKey] : null;
+    if (
+      entry &&
+      typeof entry.limit === 'number' &&
+      Number.isFinite(entry.limit) &&
+      entry.limit >= 10_000 &&
+      entry.limit <= rawSize
+    ) {
+      return entry.limit;
+    }
+  } catch {
+    // Missing or unreadable cache -> fail open
+  }
+  return null;
+}
+
+function writeCachedContextCeiling(modelKey, limit, rawSize, cacheDir) {
+  if (!modelKey || !Number.isFinite(limit) || limit < 10_000 || limit > rawSize) return;
+  const filePath = getContextCeilingCachePath(cacheDir);
+  if (!filePath) return;
+  try {
+    let data = {};
+    try {
+      const existing = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+        data = existing;
+      }
+    } catch {
+      // Fresh cache file
+    }
+    if (data[modelKey]?.limit === limit && data[modelKey]?.rawSize === rawSize) {
+      return;
+    }
+    data[modelKey] = { limit, rawSize, updatedAt: Date.now() };
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // Cosmetic cache; fail open
+  }
+}
+
+function defaultColdContextCeiling(modelName, rawSize) {
+  if (!Number.isFinite(rawSize) || rawSize < 1_000_000) return null;
+  const key = normalizeContextModelKey(modelName, rawSize);
+  if (!key) return null;
+  const baseName = key.slice(0, key.indexOf('@'));
+  if (HALF_WINDOW_1M_MODEL_RE.test(baseName)) {
+    return Math.round(rawSize * 0.5);
+  }
+  return null;
+}
+
+function unpackContextOptions(optionsOrEnv) {
+  if (!optionsOrEnv || typeof optionsOrEnv !== 'object') {
+    return { env: process.env, model: '', cacheDir: undefined };
+  }
+  const isOptionsBag =
+    Object.hasOwn(optionsOrEnv, 'env') ||
+    Object.hasOwn(optionsOrEnv, 'model') ||
+    Object.hasOwn(optionsOrEnv, 'cacheDir');
+  if (isOptionsBag) {
+    return {
+      env: optionsOrEnv.env || process.env,
+      model: typeof optionsOrEnv.model === 'string' ? optionsOrEnv.model : '',
+      cacheDir: optionsOrEnv.cacheDir,
+    };
+  }
+  // Backward-compatible signature: 3rd argument passed directly as `env`
+  return { env: optionsOrEnv, model: '', cacheDir: null };
+}
+
+/**
  * Resolve mathematically consistent context window usage `{ used, limit, percent }`.
  *
  * Antigravity CLI reports `context_window_size` as the raw model limit (e.g. 1M / 1,048,576)
  * while aligning `used_percentage` with the model's effective auto-compaction ceiling
  * (e.g. 512k for Gemini 4 Neon). Naively displaying `total_input_tokens / context_window_size`
- * alongside `used_percentage` produces contradictory output like `401.1k/1M 78%`.
+ * alongside `used_percentage` produces contradictory output like `401.1k/1M 78%`, or `0/1M 0%`
+ * on brand-new sessions before the first message.
  *
  * Resolution order:
  *   1. Explicit ceiling field (`auto_compact_threshold`, `compaction_threshold`, etc.)
  *   2. `AGY_CLI_AUTO_COMPACT_OVERRIDE` environment variable
- *   3. Consistency check against `used_percentage`:
- *      - Matches `used / rawSize` -> keep `rawSize`
- *      - Exceeds `used / rawSize` -> infer effective ceiling (`used / (pct / 100)`) and snap
- *        to standard ceiling (e.g. 512k), OR detect legacy `(in + out) / rawSize` formula
- *   4. Fallback to `rawSize`
+ *   3. Live ratio reconciliation when `totalInput > 0 && reportedPct >= 2` (persisting the
+ *      learned ceiling per `(model, rawSize)` for future cold-start sessions)
+ *   4. Cold/low-signal (`0%` / `< 2%`) lookup: learned per-model cache -> known Antigravity
+ *      1M auto-compaction default (`512k` for Gemini 4) -> fallback `rawSize`
  *
  * @param {Record<string, any>} usage
  * @param {Record<string, any>} [transcriptUsage={}]
- * @param {Record<string, string|undefined>} [env=process.env]
+ * @param {Record<string, any>} [optionsOrEnv=process.env]
  * @returns {{ used: number, limit: number, percent: number }}
  */
-export function resolveContextWindow(usage = {}, transcriptUsage = {}, env = process.env) {
+export function resolveContextWindow(usage = {}, transcriptUsage = {}, optionsOrEnv = process.env) {
   const safeUsage = usage && typeof usage === 'object' ? usage : {};
   const safeTranscript = transcriptUsage && typeof transcriptUsage === 'object' ? transcriptUsage : {};
+  const { env, model, cacheDir } = unpackContextOptions(optionsOrEnv);
 
   const totalInput = firstFiniteNumber(safeUsage.total_input_tokens, safeTranscript.total_input_tokens) ?? 0;
   const totalOutput = firstFiniteNumber(safeUsage.total_output_tokens, safeTranscript.total_output_tokens) ?? 0;
   const rawSize = firstFiniteNumber(safeUsage.context_window_size, safeTranscript.context_window_size) ?? 0;
   const reportedPct = firstFiniteNumber(safeUsage.used_percentage, safeTranscript.used_percentage);
+  const modelKey = normalizeContextModelKey(model, rawSize);
 
   // 1. Explicit effective ceiling field from AGY (if present)
   const explicitCeiling = firstFiniteNumber(
@@ -149,14 +262,16 @@ export function resolveContextWindow(usage = {}, transcriptUsage = {}, env = pro
     return { used: totalInput, limit: envCeiling, percent };
   }
 
-  // 3. Reconcile `totalInput`, `rawSize`, and `reportedPct`
-  if (reportedPct !== undefined && reportedPct > 0 && totalInput > 0 && rawSize > 0) {
+  // 3. Reconcile `totalInput`, `rawSize`, and `reportedPct` when signal is strong enough
+  const hasStrongSignal = reportedPct !== undefined && reportedPct >= 2 && totalInput > 0 && rawSize > 0;
+  if (hasStrongSignal) {
     const rawPct = (totalInput / rawSize) * 100;
     const isConsistentWithRaw =
       Math.abs(rawPct - reportedPct) <= 1.2 ||
       (rawPct > 0 && Math.abs(reportedPct - rawPct) / rawPct <= 0.12);
 
     if (isConsistentWithRaw) {
+      writeCachedContextCeiling(modelKey, rawSize, rawSize, cacheDir);
       return { used: totalInput, limit: rawSize, percent: reportedPct };
     }
 
@@ -164,10 +279,11 @@ export function resolveContextWindow(usage = {}, transcriptUsage = {}, env = pro
       const hasFinePct = reportedPct >= 2 || reportedPct !== Math.round(reportedPct);
       const impliedLimit = totalInput / (reportedPct / 100);
 
-      // 3a. Exact binary half-window / standard fraction of rawSize (e.g. 50% -> 512k on 1M window)
+      // 3a. Exact binary half/quarter fraction of rawSize (e.g. 50% -> 512k on 1M window)
       if (hasFinePct && totalInput >= 5_000 && impliedLimit >= 10_000 && impliedLimit < rawSize * 0.95) {
-        const fracSnap = snapToRawFraction(impliedLimit, rawSize, [0.5, 0.75, 0.8, 0.25]);
+        const fracSnap = snapToRawFraction(impliedLimit, rawSize, [0.5, 0.25]);
         if (fracSnap !== null) {
+          writeCachedContextCeiling(modelKey, fracSnap, rawSize, cacheDir);
           return { used: totalInput, limit: fracSnap, percent: reportedPct };
         }
       }
@@ -177,6 +293,7 @@ export function resolveContextWindow(usage = {}, transcriptUsage = {}, env = pro
         const combinedUsed = totalInput + totalOutput;
         const combinedPct = (combinedUsed / rawSize) * 100;
         if (Math.abs(combinedPct - reportedPct) <= 0.5) {
+          writeCachedContextCeiling(modelKey, rawSize, rawSize, cacheDir);
           return { used: combinedUsed, limit: rawSize, percent: reportedPct };
         }
       }
@@ -185,6 +302,7 @@ export function resolveContextWindow(usage = {}, transcriptUsage = {}, env = pro
       if (hasFinePct && totalInput >= 5_000 && impliedLimit >= 10_000 && impliedLimit < rawSize * 0.95) {
         const stdSnap = snapToStandardCeiling(impliedLimit, rawSize);
         if (stdSnap !== null) {
+          writeCachedContextCeiling(modelKey, stdSnap, rawSize, cacheDir);
           return { used: totalInput, limit: stdSnap, percent: reportedPct };
         }
       }
@@ -194,7 +312,31 @@ export function resolveContextWindow(usage = {}, transcriptUsage = {}, env = pro
         const rounded = impliedLimit >= 100_000
           ? Math.round(impliedLimit / 10_000) * 10_000
           : Math.round(impliedLimit / 1_000) * 1_000;
+        writeCachedContextCeiling(modelKey, rounded, rawSize, cacheDir);
         return { used: totalInput, limit: rounded, percent: reportedPct };
+      }
+    }
+  }
+
+  // 4. Cold-start (`0/rawSize 0%`) or low-signal (`< 2%`) resolution:
+  //    prefer learned per-(model, rawSize) ceiling, then known Antigravity 1M default.
+  if (rawSize > 0) {
+    const priorLimit =
+      readCachedContextCeiling(modelKey, rawSize, cacheDir) ??
+      defaultColdContextCeiling(model, rawSize);
+
+    if (priorLimit !== null && priorLimit > 0 && priorLimit <= rawSize) {
+      const priorPct = (totalInput / priorLimit) * 100;
+      const consistentWithPrior =
+        reportedPct === undefined ||
+        totalInput === 0 ||
+        Math.abs(priorPct - reportedPct) <= 1.2;
+      if (consistentWithPrior) {
+        return {
+          used: totalInput,
+          limit: priorLimit,
+          percent: reportedPct !== undefined ? reportedPct : priorPct,
+        };
       }
     }
   }
@@ -253,6 +395,7 @@ export function renderStatusline({
   quota = null,
   config = {},
   now = Date.now(),
+  cacheDir = undefined,
 } = {}) {
   const safeAgyData = agyData && typeof agyData === 'object' ? agyData : {};
   const safeConfig = config && typeof config === 'object' ? config : {};
@@ -424,7 +567,10 @@ export function renderStatusline({
 
   const totalInput = firstFiniteNumber(usage.total_input_tokens, transcriptUsage.total_input_tokens) ?? 0;
   const totalOutput = firstFiniteNumber(usage.total_output_tokens, transcriptUsage.total_output_tokens) ?? 0;
-  const ctxResolved = resolveContextWindow(usage, transcriptUsage);
+  const ctxResolved = resolveContextWindow(usage, transcriptUsage, {
+    model: safeAgyData.model?.id || safeAgyData.model?.display_name || '',
+    cacheDir,
+  });
   const ctxUsed = ctxResolved.used;
   const ctxLimit = ctxResolved.limit;
   const ctxPercent = ctxResolved.percent;
