@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getAntigravityDir, getCacheDir } from './config.js';
+import { readConversationTelemetry } from './gen-metadata.js';
 
 const MIN_DURATION_MS = 300;
 const MIN_API_DELTA_MS = 500;
@@ -43,6 +44,7 @@ function isOptionsBag(obj) {
     'now' in obj ||
     'cliLogPath' in obj ||
     'sseTimestamps' in obj ||
+    'conversationDbPath' in obj ||
     'transcriptPath' in obj ||
     'transcript' in obj
   );
@@ -337,11 +339,12 @@ function resolveCompletedStepEndMs(step, firstMs, liveNowMs) {
 
 /**
  * Compute live and persisted output speed (`tok/s`) and Time-To-First-Token (`ttftMs`).
- * Combines:
- *   1. Explicit telemetry fields (`ttft_ms` / `latency.ttft_ms` / `cost.total_api_duration_ms`)
- *   2. Per-step isolation across multi-step tool turns (prevents TTFT/tool time from diluting tok/s)
- *   3. Live `agent_state` transitions + `cli.log` SSE microsecond first-chunk timestamps
- *   4. `transcript.lastPlannerStep` + `cli.log` cold-start fallback
+ * Priority order:
+ *   1. Explicit telemetry fields (`ttft_ms` / `latency.ttft_ms` / `output_speed` / `speed`)
+ *   2. Native Antigravity `conversations/<id>.db` `gen_metadata` protobuf timers
+ *      (`field 1.11` TTFT, `field 1.12` stream duration, `field 1.4.3` output tokens)
+ *   3. Explicit cumulative `cost.total_api_duration_ms` delta
+ *   4. Per-step `transcript.jsonl` + `cli.log` SSE & live wall-clock state machine fallback
  *
  * @param {Record<string, any>|null} agyData
  * @param {Record<string, any>|null} [transcript=null]
@@ -452,6 +455,36 @@ export function getPerformanceMetrics(agyData, transcript = null, options = {}) 
     ttftMs: null,
     speed: null,
   };
+
+  // Path 0: Native Antigravity conversation DB (`gen_metadata` protobuf fields 1.11 TTFT & 1.12 stream duration).
+  // Authoritative nanosecond-accurate timing recorded by AGY's HTTP/SSE client — eliminates whole-second
+  // transcript truncation bias, tool-execution leakage, and multi-tab cli.log mismatches.
+  const nativeMetrics = !isCount(explicitApiDurationMs)
+    ? readConversationTelemetry(agyData, resolvedOptions)
+    : null;
+  const nativeTtft = nativeMetrics && isValidTtft(nativeMetrics.ttftMs) ? nativeMetrics.ttftMs : null;
+  const nativeSpeed = nativeMetrics && isValidSpeed(nativeMetrics.speed) ? nativeMetrics.speed : null;
+
+  if (nativeTtft !== null && nativeSpeed !== null) {
+    next.ttftMs = nativeTtft;
+    next.speed = nativeSpeed;
+    next.phase = isGenerating ? 'generating' : 'idle';
+    if (isCount(totalOut)) {
+      next.lastTotalOut = totalOut;
+      next.baseTotalOut = totalOut;
+    }
+    if (resolvedTranscript?.lastPlannerStep && Number.isInteger(resolvedTranscript.lastPlannerStep.stepIndex)) {
+      next.lastStepIndex = Math.max(next.lastStepIndex, resolvedTranscript.lastPlannerStep.stepIndex);
+    }
+    next.lastUpdateMs = now;
+    if (file) {
+      writeState(file, next);
+    }
+    return {
+      speed: isValidSpeed(explicitSpeed) ? explicitSpeed : nativeSpeed,
+      ttftMs: isValidTtft(explicitTtft) ? explicitTtft : nativeTtft,
+    };
+  }
 
   // Path A: Explicit cumulative API duration delta
   if (isCount(explicitApiDurationMs) && usage) {
@@ -712,6 +745,13 @@ export function getPerformanceMetrics(agyData, transcript = null, options = {}) 
     if (step && stepHasReliableEnd && Number.isInteger(step.stepIndex) && step.stepIndex > next.lastStepIndex) {
       next.lastStepIndex = step.stepIndex;
     }
+  }
+
+  if (nativeTtft !== null) {
+    next.ttftMs = nativeTtft;
+  }
+  if (nativeSpeed !== null) {
+    next.speed = nativeSpeed;
   }
 
   if (isCount(totalOut)) {
