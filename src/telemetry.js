@@ -465,9 +465,13 @@ export function getPerformanceMetrics(agyData, transcript = null, options = {}) 
   const nativeTtft = nativeMetrics && isValidTtft(nativeMetrics.ttftMs) ? nativeMetrics.ttftMs : null;
   const nativeSpeed = nativeMetrics && isValidSpeed(nativeMetrics.speed) ? nativeMetrics.speed : null;
 
-  if (nativeTtft !== null && nativeSpeed !== null) {
-    next.ttftMs = nativeTtft;
-    next.speed = nativeSpeed;
+  if (nativeTtft !== null || nativeSpeed !== null) {
+    if (nativeTtft !== null) {
+      next.ttftMs = nativeTtft;
+    }
+    if (nativeSpeed !== null) {
+      next.speed = nativeSpeed;
+    }
     next.phase = isGenerating ? 'generating' : 'idle';
     if (isCount(totalOut)) {
       next.lastTotalOut = totalOut;
@@ -481,8 +485,8 @@ export function getPerformanceMetrics(agyData, transcript = null, options = {}) 
       writeState(file, next);
     }
     return {
-      speed: isValidSpeed(explicitSpeed) ? explicitSpeed : nativeSpeed,
-      ttftMs: isValidTtft(explicitTtft) ? explicitTtft : nativeTtft,
+      speed: isValidSpeed(explicitSpeed) ? explicitSpeed : next.speed,
+      ttftMs: isValidTtft(explicitTtft) ? explicitTtft : next.ttftMs,
     };
   }
 

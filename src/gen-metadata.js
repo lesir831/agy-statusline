@@ -5,13 +5,19 @@ import path from 'node:path';
 import { getAntigravityDir } from './config.js';
 
 const MAX_VARINT_BYTES = 10;
-const MIN_NATIVE_STREAM_MS = 100;
-const MIN_NATIVE_OUTPUT_TOKENS = 5;
+const MIN_NATIVE_OUTPUT_TOKENS = 20;
+const MIN_NON_REASONING_STREAM_MS = 150;
+const MIN_LIVE_REASONING_STREAM_MS = 1000;
+const MIN_BUFFERED_REASONING_STREAM_MS = 3000;
+const MIN_LOW_REASONING_STREAM_MS = 2000;
+const MIN_FALLBACK_VISIBLE_TOKENS = 25;
+const MIN_FALLBACK_VISIBLE_STREAM_MS = 500;
+const MAX_FALLBACK_VISIBLE_SPEED = 260;
 const MIN_TTFT_MS = 50;
 const MAX_TTFT_MS = 180_000;
 const MAX_DECODE_SPEED = 1500;
 const MAX_PLAUSIBLE_SPEED = 2000;
-const DEFAULT_ROW_LIMIT = 5;
+const DEFAULT_ROW_LIMIT = 15;
 const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const BRAIN_TRANSCRIPT_RE = /^(.*)[/\\]brain[/\\]([A-Za-z0-9_-]{1,128})[/\\]/;
 
@@ -327,13 +333,60 @@ export function readGenMetadataRows(dbPath, limit = DEFAULT_ROW_LIMIT) {
 }
 
 /**
- * Extract native TTFT and decode speed (`tok/s`) directly from the conversation's
- * local `gen_metadata` table, matching Antigravity's native server-stream timers:
- *   - `ttftMs` = `field 1.11` (truncated to integer ms)
- *   - `speed`  = `field 1.4.3 / (field 1.12 / 1000)` (pure decode throughput)
+ * Determine whether a decoded `gen_metadata` row provides an unbiased decode
+ * throughput sample (`outputTokens / streamDuration`).
  *
- * Walks newest-to-oldest across up to 5 recent rows so a tiny/aborted latest step
- * still yields a valid speed from the immediately preceding step.
+ * Models that buffer internal reasoning tokens before emitting the first SSE chunk
+ * (e.g. Gemini thinking models, where `reasoningTokens > 0 && visibleOutputTokens > 0`)
+ * fold pre-TTFT thinking tokens into `outputTokens` (`1.4.3`) while excluding their
+ * generation time from `streamDurationMs` (`1.12`). On short streams (`< 3s`) or steps
+ * dominated by pre-TTFT thinking (`stream < 0.5 * ttft`), dividing total `outputTokens`
+ * by `streamDurationMs` inflates `tok/s` by 2x-10x (300-1000+ tok/s).
+ *
+ * @param {ReturnType<typeof decodeGenMetadataBlob>} decoded
+ * @returns {boolean}
+ */
+export function isCleanDecodeStep(decoded) {
+  if (!decoded || decoded.outputTokens < MIN_NATIVE_OUTPUT_TOKENS) return false;
+  if (typeof decoded.streamDurationMs !== 'number' || !Number.isFinite(decoded.streamDurationMs)) {
+    return false;
+  }
+
+  const hasBufferedReasoning = decoded.reasoningTokens > 0 && decoded.visibleOutputTokens > 0;
+  if (hasBufferedReasoning) {
+    const ttftMs = typeof decoded.ttftMs === 'number' && decoded.ttftMs > 0 ? decoded.ttftMs : 0;
+    if (decoded.streamDurationMs >= MIN_BUFFERED_REASONING_STREAM_MS && decoded.streamDurationMs >= ttftMs * 0.5) {
+      return true;
+    }
+    if (
+      decoded.streamDurationMs >= MIN_LOW_REASONING_STREAM_MS &&
+      decoded.reasoningTokens <= decoded.outputTokens * 0.25
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  // Models that stream reasoning live without a hidden pre-TTFT buffer (e.g. Claude)
+  if (decoded.reasoningTokens > 0) {
+    return decoded.streamDurationMs >= MIN_LIVE_REASONING_STREAM_MS;
+  }
+
+  // Pure non-reasoning models have no hidden thinking buffer
+  return decoded.streamDurationMs >= MIN_NON_REASONING_STREAM_MS;
+}
+
+/**
+ * Extract native TTFT and decode speed (`tok/s`) directly from the conversation's
+ * local `gen_metadata` table, matching standard decode throughput (`out / (total - ttft)`):
+ *   - `ttftMs` = `field 1.11` (truncated to integer ms) from the latest valid step
+ *   - `speed`  = `field 1.4.3 / (field 1.12 / 1000)` from the latest unbiased decode step
+ *                of the active model (filtering short/pre-TTFT hidden-reasoning bursts)
+ *
+ * Walks newest-to-oldest across up to 15 recent rows of the active model so short
+ * tool-call bursts never inflate `tok/s` to 300-1000+ tok/s. On brand-new sessions
+ * that only have short buffered-reasoning steps so far, falls back conservatively to
+ * `visibleOutputTokens / streamDurationMs` (capped at 260 tok/s).
  *
  * @param {Record<string, any>|null} agyData
  * @param {Object} [options={}]
@@ -353,21 +406,24 @@ export function readConversationTelemetry(agyData = null, options = {}) {
   const rows = readGenMetadataRows(dbPath, options.rowLimit || DEFAULT_ROW_LIMIT);
   if (rows.length === 0) return null;
 
-  let latestIdx = rows[0].idx;
+  const decodedRows = [];
+  for (const row of rows) {
+    const decoded = decodeGenMetadataBlob(row.data);
+    if (decoded) {
+      decodedRows.push({ idx: row.idx, decoded });
+    }
+  }
+  if (decodedRows.length === 0) return null;
+
+  const latestIdx = decodedRows[0].idx;
+  const activeModel = decodedRows[0].decoded.model || null;
   let ttftMs = null;
   let speed = null;
   let outputTokens = 0;
   let streamDurationMs = null;
-  let model = null;
 
-  for (const row of rows) {
-    const decoded = decodeGenMetadataBlob(row.data);
-    if (!decoded) continue;
-
-    if (model === null && decoded.model) {
-      model = decoded.model;
-    }
-
+  // Pass 1: Latest valid TTFT (always exact per step) + latest clean unbiased decode speed
+  for (const { decoded } of decodedRows) {
     if (
       ttftMs === null &&
       typeof decoded.ttftMs === 'number' &&
@@ -377,45 +433,72 @@ export function readConversationTelemetry(agyData = null, options = {}) {
       ttftMs = decoded.ttftMs;
     }
 
-    if (
-      speed === null &&
-      decoded.outputTokens >= MIN_NATIVE_OUTPUT_TOKENS &&
-      typeof decoded.streamDurationMs === 'number' &&
-      decoded.streamDurationMs >= MIN_NATIVE_STREAM_MS
-    ) {
-      const decodeSpeed = decoded.outputTokens / (decoded.streamDurationMs / 1000);
-      if (decodeSpeed > 0 && decodeSpeed <= MAX_DECODE_SPEED) {
-        speed = decodeSpeed;
-        outputTokens = decoded.outputTokens;
-        streamDurationMs = decoded.streamDurationMs;
-      } else if (
-        decoded.visibleOutputTokens >= MIN_NATIVE_OUTPUT_TOKENS &&
-        decoded.reasoningTokens > 0
-      ) {
-        // Hidden reasoning tokens completed during TTFT before the first streamed chunk:
-        // measure decode speed from the visible tokens that actually streamed during `1.12`.
-        const visibleSpeed = decoded.visibleOutputTokens / (decoded.streamDurationMs / 1000);
-        if (visibleSpeed > 0 && visibleSpeed <= MAX_DECODE_SPEED) {
-          speed = visibleSpeed;
-          outputTokens = decoded.visibleOutputTokens;
-          streamDurationMs = decoded.streamDurationMs;
-        }
+    if (speed === null) {
+      if (activeModel && decoded.model && decoded.model !== activeModel) {
+        continue;
       }
-      if (speed === null && typeof decoded.ttftMs === 'number' && decoded.ttftMs >= 0) {
-        const totalMs = decoded.ttftMs + decoded.streamDurationMs;
-        if (totalMs >= MIN_NATIVE_STREAM_MS) {
-          const totalSpeed = decoded.outputTokens / (totalMs / 1000);
-          if (totalSpeed > 0 && totalSpeed <= MAX_PLAUSIBLE_SPEED) {
-            speed = totalSpeed;
-            outputTokens = decoded.outputTokens;
-            streamDurationMs = decoded.streamDurationMs;
-          }
+      if (isCleanDecodeStep(decoded)) {
+        const decodeSpeed = decoded.outputTokens / (decoded.streamDurationMs / 1000);
+        if (decodeSpeed > 0 && decodeSpeed <= MAX_DECODE_SPEED) {
+          speed = decodeSpeed;
+          outputTokens = decoded.outputTokens;
+          streamDurationMs = decoded.streamDurationMs;
         }
       }
     }
 
     if (ttftMs !== null && speed !== null) {
       break;
+    }
+  }
+
+  // Pass 2: Brand-new session with only short buffered-reasoning steps so far:
+  // measure only the visible tokens that actually streamed during `1.12`.
+  if (speed === null) {
+    for (const { decoded } of decodedRows) {
+      if (activeModel && decoded.model && decoded.model !== activeModel) {
+        continue;
+      }
+      if (
+        decoded.visibleOutputTokens >= MIN_FALLBACK_VISIBLE_TOKENS &&
+        typeof decoded.streamDurationMs === 'number' &&
+        decoded.streamDurationMs >= MIN_FALLBACK_VISIBLE_STREAM_MS
+      ) {
+        const visibleSpeed = decoded.visibleOutputTokens / (decoded.streamDurationMs / 1000);
+        if (visibleSpeed > 0 && visibleSpeed <= MAX_FALLBACK_VISIBLE_SPEED) {
+          speed = visibleSpeed;
+          outputTokens = decoded.visibleOutputTokens;
+          streamDurationMs = decoded.streamDurationMs;
+          break;
+        }
+      }
+    }
+  }
+
+  // Pass 3: Final conservative fallback for sessions with zero visible breakdown (e.g. short burst only)
+  if (speed === null) {
+    for (const { decoded } of decodedRows) {
+      if (activeModel && decoded.model && decoded.model !== activeModel) {
+        continue;
+      }
+      if (
+        decoded.outputTokens >= MIN_NATIVE_OUTPUT_TOKENS &&
+        typeof decoded.ttftMs === 'number' &&
+        decoded.ttftMs >= 0 &&
+        typeof decoded.streamDurationMs === 'number' &&
+        decoded.streamDurationMs > 0
+      ) {
+        const totalMs = decoded.ttftMs + decoded.streamDurationMs;
+        if (totalMs >= MIN_FALLBACK_VISIBLE_STREAM_MS) {
+          const totalSpeed = decoded.outputTokens / (totalMs / 1000);
+          if (totalSpeed > 0 && totalSpeed <= MAX_PLAUSIBLE_SPEED) {
+            speed = totalSpeed;
+            outputTokens = decoded.outputTokens;
+            streamDurationMs = decoded.streamDurationMs;
+            break;
+          }
+        }
+      }
     }
   }
 
@@ -429,6 +512,6 @@ export function readConversationTelemetry(agyData = null, options = {}) {
     speed,
     outputTokens,
     streamDurationMs,
-    model,
+    model: activeModel,
   };
 }

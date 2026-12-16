@@ -7,6 +7,7 @@ import path from 'node:path';
 
 import {
   decodeGenMetadataBlob,
+  isCleanDecodeStep,
   resolveConversationDbPath,
   readGenMetadataRows,
   readConversationTelemetry,
@@ -224,7 +225,7 @@ describe('conversation SQLite gen_metadata integration', () => {
     assert.ok(Math.abs(metrics.speed - (4023 / 34.26)) < 1e-4);
   });
 
-  it('walks back on tiny latest row and applies burst cap fallback on extreme sub-second bursts', (t) => {
+  it('filters short and pre-TTFT hidden-reasoning bursts, walks back to clean same-model steps, and handles cold short sessions', (t) => {
     if (!DatabaseSync) {
       t.skip('node:sqlite unavailable on this Node runtime');
       return;
@@ -235,69 +236,128 @@ describe('conversation SQLite gen_metadata integration', () => {
     db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);');
     const insert = db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)');
 
-    // Row 10: solid multi-second step (out=1927, TTFT=4779ms, stream=9095ms -> 211.9 tok/s)
+    // Row 10: clean multi-second Gemini 4 Neon step (out=2259, vis=2004, think=255, TTFT=4376ms, stream=14377ms -> 157.1 tok/s)
     const blob10 = buildGenMetadataBlob({
-      outputTokens: 1927,
+      model: 'gemini-4-neon',
+      outputTokens: 2259,
+      visibleOutputTokens: 2004,
+      reasoningTokens: 255,
       ttftSeconds: 4,
-      ttftNanos: 779_000_000,
-      streamSeconds: 9,
-      streamNanos: 95_000_000,
+      ttftNanos: 376_000_000,
+      streamSeconds: 14,
+      streamNanos: 377_000_000,
     });
     insert.run(10, blob10, blob10.length);
 
-    // Row 11: tiny 1-token hiccup (out=1, TTFT=2101ms, stream=53ms) -> keep newest TTFT, walk back for speed!
+    // Row 11: tiny 1-token hiccup -> keeps newest TTFT, walks back to Row 10 (~157.1 tok/s)
     const blob11 = buildGenMetadataBlob({
+      model: 'gemini-4-neon',
       outputTokens: 1,
+      visibleOutputTokens: 1,
+      reasoningTokens: 0,
       ttftSeconds: 2,
       ttftNanos: 101_000_000,
       streamSeconds: 0,
       streamNanos: 53_000_000,
     });
     insert.run(11, blob11, blob11.length);
+
+    // Row 12: short hidden-reasoning burst (out=231, vis=25, think=206, TTFT=6281ms, stream=509ms -> naive 453.8 tok/s!)
+    // MUST be rejected as burst and walk back to clean Row 10 (~157.1 tok/s), while keeping newest TTFT (6281ms)
+    const blob12 = buildGenMetadataBlob({
+      model: 'gemini-4-neon',
+      outputTokens: 231,
+      visibleOutputTokens: 25,
+      reasoningTokens: 206,
+      ttftSeconds: 6,
+      ttftNanos: 281_000_000,
+      streamSeconds: 0,
+      streamNanos: 509_000_000,
+    });
+    insert.run(12, blob12, blob12.length);
     db.close();
 
-    const walkback = readConversationTelemetry(null, { conversationDbPath: dbPath });
-    assert.ok(walkback);
-    assert.equal(walkback.ttftMs, 2101);
-    assert.ok(Math.abs(walkback.speed - (1927 / 9.095)) < 1e-4);
+    const shortBurst = readConversationTelemetry(null, { conversationDbPath: dbPath });
+    assert.ok(shortBurst);
+    assert.equal(shortBurst.ttftMs, 6281);
+    assert.ok(Math.abs(shortBurst.speed - (2259 / 14.377)) < 1e-2);
 
-    // Append Row 12: hidden-reasoning burst row (out=794, vis=130, think=664, TTFT=8183ms, stream=521ms -> 1524 > 1500 cap)
-    // Uses visible streamed tokens / streamDurationMs: 130 / 0.521s = ~249.5 tok/s
+    // Row 13: medium pre-TTFT-dominated hidden-reasoning burst (out=2360, vis=1113, think=1247, TTFT=11916ms, stream=4538ms -> naive 520 tok/s!)
+    // stream < 0.5 * ttft -> rejected, still walks back to Row 10 (~157.1 tok/s)
     const db2 = new DatabaseSync(dbPath);
-    const blob12 = buildGenMetadataBlob({
-      outputTokens: 794,
-      visibleOutputTokens: 130,
-      reasoningTokens: 664,
-      ttftSeconds: 8,
-      ttftNanos: 183_000_000,
-      streamSeconds: 0,
-      streamNanos: 521_000_000,
+    const blob13 = buildGenMetadataBlob({
+      model: 'gemini-4-neon',
+      outputTokens: 2360,
+      visibleOutputTokens: 1113,
+      reasoningTokens: 1247,
+      ttftSeconds: 11,
+      ttftNanos: 916_000_000,
+      streamSeconds: 4,
+      streamNanos: 538_000_000,
     });
-    db2.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(12, blob12, blob12.length);
+    db2.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(13, blob13, blob13.length);
     db2.close();
 
-    const visBurst = readConversationTelemetry(null, { conversationDbPath: dbPath });
-    assert.ok(visBurst);
-    assert.equal(visBurst.ttftMs, 8183);
-    assert.ok(Math.abs(visBurst.speed - (130 / 0.521)) < 1e-2);
+    const medBurst = readConversationTelemetry(null, { conversationDbPath: dbPath });
+    assert.ok(medBurst);
+    assert.equal(medBurst.ttftMs, 11916);
+    assert.ok(Math.abs(medBurst.speed - (2259 / 14.377)) < 1e-2);
 
-    // Append Row 13: burst row with zero visible breakdown -> falls back to total duration: 1185 / 10.491s = ~112.95 tok/s
-    const db3 = new DatabaseSync(dbPath);
-    const blob13 = buildGenMetadataBlob({
-      outputTokens: 1185,
-      visibleOutputTokens: 0,
-      reasoningTokens: 1185,
-      ttftSeconds: 10,
-      ttftNanos: 173_000_000,
+    // Brand-new session with ONLY a single short buffered-reasoning step (out=177, vis=70, think=107, TTFT=6344ms, stream=550ms)
+    // Must use conservative visible/stream (70 / 0.55 = 127.3 tok/s), NEVER bogus out/stream (321.8 tok/s)!
+    const shortOnlyDb = path.join(tmpDir, 'session-short-only.db');
+    const db3 = new DatabaseSync(shortOnlyDb);
+    db3.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);');
+    const blobShort = buildGenMetadataBlob({
+      model: 'gemini-4-neon',
+      outputTokens: 177,
+      visibleOutputTokens: 70,
+      reasoningTokens: 107,
+      ttftSeconds: 6,
+      ttftNanos: 344_000_000,
       streamSeconds: 0,
-      streamNanos: 318_000_000,
+      streamNanos: 550_000_000,
     });
-    db3.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(13, blob13, blob13.length);
+    db3.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(1, blobShort, blobShort.length);
     db3.close();
 
-    const totBurst = readConversationTelemetry(null, { conversationDbPath: dbPath });
-    assert.ok(totBurst);
-    assert.equal(totBurst.ttftMs, 10173);
-    assert.ok(Math.abs(totBurst.speed - (1185 / 10.491)) < 1e-3);
+    const coldShort = readConversationTelemetry(null, { conversationDbPath: shortOnlyDb });
+    assert.ok(coldShort);
+    assert.equal(coldShort.ttftMs, 6344);
+    assert.ok(Math.abs(coldShort.speed - (70 / 0.55)) < 1e-2);
+
+    // Model switch isolation + non-reasoning model clean acceptance
+    assert.equal(
+      isCleanDecodeStep({ outputTokens: 41, visibleOutputTokens: 41, reasoningTokens: 0, ttftMs: 971, streamDurationMs: 181 }),
+      true,
+    );
+    assert.equal(
+      isCleanDecodeStep({ outputTokens: 231, visibleOutputTokens: 25, reasoningTokens: 206, ttftMs: 6281, streamDurationMs: 509 }),
+      false,
+    );
+
+    // Switching from gemini-4-neon to claude-opus-5-5-high does NOT inherit Neon's clean step
+    const switchDb = path.join(tmpDir, 'session-model-switch.db');
+    const db4 = new DatabaseSync(switchDb);
+    db4.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);');
+    db4.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(1, blob10, blob10.length);
+    const claudeStep = buildGenMetadataBlob({
+      model: 'claude-opus-5-5-high',
+      outputTokens: 430,
+      visibleOutputTokens: 0,
+      reasoningTokens: 430,
+      ttftSeconds: 1,
+      ttftNanos: 501_000_000,
+      streamSeconds: 4,
+      streamNanos: 46_000_000,
+    });
+    db4.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(2, claudeStep, claudeStep.length);
+    db4.close();
+
+    const switched = readConversationTelemetry(null, { conversationDbPath: switchDb });
+    assert.ok(switched);
+    assert.equal(switched.model, 'claude-opus-5-5-high');
+    assert.equal(switched.ttftMs, 1501);
+    assert.ok(Math.abs(switched.speed - (430 / 4.046)) < 1e-2);
   });
 });
