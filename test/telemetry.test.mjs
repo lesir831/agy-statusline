@@ -492,6 +492,7 @@ describe('formatSpeedValue & formatTtft', () => {
     assert.equal(formatTtft(1000), '1.0s');
     assert.equal(formatTtft(2440), '2.4s');
     assert.equal(formatTtft(59_940), '59.9s');
+    assert.equal(formatTtft(59_960), '1m');
     assert.equal(formatTtft(60_000), '1m');
     assert.equal(formatTtft(72_000), '1m12s');
     assert.equal(formatTtft(119_600), '2m');

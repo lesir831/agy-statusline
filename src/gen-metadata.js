@@ -423,7 +423,12 @@ export function readConversationTelemetry(agyData = null, options = {}) {
   let streamDurationMs = null;
 
   // Pass 1: Latest valid TTFT (always exact per step) + latest clean unbiased decode speed
+  // Both scoped to `activeModel` so a model switch never inherits a prior model's metrics.
   for (const { decoded } of decodedRows) {
+    if (activeModel && decoded.model && decoded.model !== activeModel) {
+      continue;
+    }
+
     if (
       ttftMs === null &&
       typeof decoded.ttftMs === 'number' &&
@@ -433,17 +438,12 @@ export function readConversationTelemetry(agyData = null, options = {}) {
       ttftMs = decoded.ttftMs;
     }
 
-    if (speed === null) {
-      if (activeModel && decoded.model && decoded.model !== activeModel) {
-        continue;
-      }
-      if (isCleanDecodeStep(decoded)) {
-        const decodeSpeed = decoded.outputTokens / (decoded.streamDurationMs / 1000);
-        if (decodeSpeed > 0 && decodeSpeed <= MAX_DECODE_SPEED) {
-          speed = decodeSpeed;
-          outputTokens = decoded.outputTokens;
-          streamDurationMs = decoded.streamDurationMs;
-        }
+    if (speed === null && isCleanDecodeStep(decoded)) {
+      const decodeSpeed = decoded.outputTokens / (decoded.streamDurationMs / 1000);
+      if (decodeSpeed > 0 && decodeSpeed <= MAX_DECODE_SPEED) {
+        speed = decodeSpeed;
+        outputTokens = decoded.outputTokens;
+        streamDurationMs = decoded.streamDurationMs;
       }
     }
 

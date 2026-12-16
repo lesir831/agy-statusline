@@ -159,7 +159,7 @@ export function formatTtft(ttftMs) {
     return null;
   }
   if (ttftMs < 1000) return `${Math.round(ttftMs)}ms`;
-  if (ttftMs < 60_000) return `${(ttftMs / 1000).toFixed(1)}s`;
+  if (ttftMs < 59_950) return `${(ttftMs / 1000).toFixed(1)}s`;
   const mins = Math.floor(ttftMs / 60_000);
   const secs = Math.round((ttftMs % 60_000) / 1000);
   if (secs === 60) return `${mins + 1}m`;

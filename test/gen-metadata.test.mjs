@@ -359,5 +359,26 @@ describe('conversation SQLite gen_metadata integration', () => {
     assert.equal(switched.model, 'claude-opus-5-5-high');
     assert.equal(switched.ttftMs, 1501);
     assert.ok(Math.abs(switched.speed - (430 / 4.046)) < 1e-2);
+
+    // If a newly switched model's row lacks TTFT (e.g. missing 1.11), never inherit prior model's TTFT
+    const db5 = new DatabaseSync(switchDb);
+    const noTtftNewModel = buildGenMetadataBlob({
+      model: 'gemini-4-carbon',
+      outputTokens: 500,
+      visibleOutputTokens: 500,
+      reasoningTokens: 0,
+      ttftSeconds: 0,
+      ttftNanos: 0,
+      streamSeconds: 4,
+      streamNanos: 0,
+    });
+    db5.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(3, noTtftNewModel, noTtftNewModel.length);
+    db5.close();
+
+    const isolatedTtft = readConversationTelemetry(null, { conversationDbPath: switchDb });
+    assert.ok(isolatedTtft);
+    assert.equal(isolatedTtft.model, 'gemini-4-carbon');
+    assert.equal(isolatedTtft.ttftMs, null);
+    assert.ok(Math.abs(isolatedTtft.speed - 125) < 1e-2);
   });
 });
