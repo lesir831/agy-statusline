@@ -125,7 +125,7 @@ describe('CLI end-to-end (bin/agy-statusline.js)', () => {
       cwd: asciiRepo,
       workspace: { current_dir: asciiRepo },
       model: { display_name: 'Gemini 4 Neon (XHigh)' },
-      cycle_mode: 'auto',
+      cycle_mode: 'yolo',
       agent_state: 'idle',
       subagents: [
         { id: 's1', status: 'running' },
@@ -176,30 +176,48 @@ describe('CLI end-to-end (bin/agy-statusline.js)', () => {
       assert.match(plain, /feat\/native-cli/);
       assert.match(plain, /\+3 -1/);
       assert.match(plain, /Gemini 4 Neon\(XH\)/);
-      assert.match(plain, /AUTO/);
+      assert.match(plain, /YOLO/);
+      assert.equal(plain.includes('AUTO'), false);
       assert.match(plain, /2 sub/);
       assert.match(plain, /95\.0 tok\/s/);
-      assert.match(plain, /TTFT 1\.4s/);
-      assert.match(plain, /Opus 5h 76% 3h25m/);
-      assert.match(plain, /Gemini 5h 94% 4h5m/);
+      assert.match(plain, /1\.4s/);
+      assert.match(plain, /Opus (?:5h )?76% 3h25m/);
+      assert.match(plain, /Gemini (?:5h )?94% 4h5m/);
 
       const maxWidth = tw - 2; // default wrapMargin = 2
       const lines = res.stdout.split('\n');
-      assert.ok(lines.length >= 1);
+      assert.ok(lines.length >= 2, `width=${tw} should separate stable top and dynamic bottom into >=2 rows`);
 
+      // Row 1 must stay static/low-churn (no real-time tok/s or Ctx leaking onto Row 1)
+      const row1Plain = stripAnsi(lines[0]);
+      assert.match(row1Plain, /demo-app/);
+      assert.equal(row1Plain.includes('tok/s'), false);
+      assert.equal(row1Plain.includes('92.4k/200k'), false);
+
+      const lineWidths = lines.map((l) => getDisplayWidth(l));
       for (let i = 0; i < lines.length; i++) {
-        const lineWidth = getDisplayWidth(lines[i]);
-        const trimmedPlain = stripAnsi(lines[i]).trim();
-        const isMultiItem = trimmedPlain.includes('  ');
-        if (isMultiItem) {
-          assert.equal(
-            lineWidth,
-            maxWidth,
-            `width=${tw} row ${i} multi-item line should align exactly to ${maxWidth}, got ${lineWidth}: ${JSON.stringify(trimmedPlain)}`,
+        assert.ok(lineWidths[i] > 0);
+        if (tw >= 48) {
+          assert.ok(
+            lineWidths[i] <= maxWidth,
+            `width=${tw} row ${i} should not exceed ${maxWidth}, got ${lineWidths[i]}: ${JSON.stringify(stripAnsi(lines[i]))}`,
           );
-        } else {
-          assert.ok(lineWidth > 0);
         }
+      }
+      if (tw >= 90) {
+        for (let i = 0; i < lines.length; i++) {
+          assert.equal(
+            lineWidths[i],
+            maxWidth,
+            `width=${tw} row ${i} must anchor flush to ${maxWidth}, got ${lineWidths[i]}`,
+          );
+        }
+      } else if (tw >= 62) {
+        assert.equal(
+          Math.max(...lineWidths),
+          maxWidth,
+          `width=${tw} multi-item rows must anchor cleanly to ${maxWidth}`,
+        );
       }
     }
 
@@ -233,22 +251,32 @@ describe('CLI end-to-end (bin/agy-statusline.js)', () => {
       assert.match(plain, /\+2 -1/);
 
       const maxWidth = tw - 2;
-      for (const line of res.stdout.split('\n')) {
-        const trimmed = stripAnsi(line).trim();
-        if (trimmed.includes('  ')) {
+      const lines = res.stdout.split('\n');
+      const widthsOut = lines.map((l) => getDisplayWidth(l));
+      for (const w of widthsOut) {
+        assert.ok(w > 0);
+        if (tw >= 48) {
+          assert.ok(w <= maxWidth, `CJK width=${tw} row exceeded ${maxWidth}: got ${w}`);
+        }
+      }
+      if (tw >= 90) {
+        for (let i = 0; i < widthsOut.length; i++) {
           assert.equal(
-            getDisplayWidth(line),
+            widthsOut[i],
             maxWidth,
-            `CJK width=${tw} multi-item row must equal ${maxWidth}: ${JSON.stringify(trimmed)}`,
+            `CJK width=${tw} row ${i} must anchor flush to ${maxWidth}, got ${widthsOut[i]}`,
           );
         }
+      } else if (tw >= 62) {
+        assert.equal(Math.max(...widthsOut), maxWidth, `CJK width=${tw} multi-item row must anchor to ${maxWidth}`);
       }
     }
   });
 
-  it('renders all cycle_mode badges (auto, plan, yolo, accept-edits)', () => {
+  it('omits AUTO/default badge while rendering plan, yolo, and accept-edits badges', () => {
     const cases = [
-      ['auto', ' AUTO '],
+      ['auto', null],
+      ['default', null],
       ['plan', ' PLAN '],
       ['yolo', ' YOLO '],
       ['accept-edits', ' EDITS '],
@@ -268,7 +296,12 @@ describe('CLI end-to-end (bin/agy-statusline.js)', () => {
       assert.equal(res.status, 0);
       assert.equal(res.stderr, '');
       const plain = stripAnsi(res.stdout);
-      assert.ok(plain.includes(expectedBadge), `Expected badge ${JSON.stringify(expectedBadge)} for mode=${mode}`);
+      if (expectedBadge === null) {
+        assert.equal(plain.includes('AUTO'), false, `Mode=${mode} must not render AUTO badge`);
+        assert.equal(plain.includes('DEFAULT'), false, `Mode=${mode} must not render DEFAULT badge`);
+      } else {
+        assert.ok(plain.includes(expectedBadge), `Expected badge ${JSON.stringify(expectedBadge)} for mode=${mode}`);
+      }
     }
   });
 

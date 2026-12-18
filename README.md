@@ -6,41 +6,39 @@ A pure-native, zero-dependency, responsive statusline for **Antigravity CLI (`ag
 
 ## Visual Showcase
 
-Zero vertical pipe (`│`) clutter. Balanced Knuth-Plass-style multi-row wrapping with left–right edge alignment eliminates ragged trailing whitespace on every screen width:
+Zero vertical pipe (`│`) clutter. Static/low-churn identity stays on the top row while real-time metrics sit below. Every row anchors cleanly to the far-left and far-right edges with one clean center gap, while a dynamic variant + micro-spacing solver keeps left and right block widths vertically aligned across 2-row and 3-row widths:
 
 ```text
-# Desktop wide (165 cols -> 1 full-width line)
-󰉋 agy-statusline   main +42 -7  ✦ Gemini 4 Neon(XH)   AUTO      󰚩 135.2k  󱔐 120.4k/1M 12%  󱐋 115 tok/s  󰔟 TTFT 2.4s  ● Opus 5h 76% 3h25m  ● Gemini 5h 94% 4h5m
+# Desktop wide (120 cols -> 2 layered full-width rows, vertically aligned left & right wings)
+󰉋 agy-statusline   main +42 -7  ✦ Gemini 4 Neon(XH)                               ● Opus 76% 3h25m  ● Gemini 94% 4h5m
+󱔐 Context 412.9k/512k 79%      󰚩 Tokens 73.9M                                       󱐋 Speed 159 tok/s      󰔟 TTFT 6.1s
 
-# Split pane / laptop (120 cols -> 2 balanced full-width lines)
-󰉋 agy-statusline   main +42 -7  ✦ Gemini 4 Neon(XH)   AUTO                                   󰚩 135.2k  󱔐 120.4k/1M 12%
-󱐋 115 tok/s  󰔟 TTFT 2.4s                                                    ● Opus 5h 76% 3h25m  ● Gemini 5h 94% 4h5m
+# Split pane / tablet (90 cols -> 3 layered full-width rows: Static -> Quotas -> Dynamic)
+󰉋 agy-statusline   main +42 -7                                      ✦ Gemini 4 Neon(XH)
+● Opus 5h 76% 3h25m                                                 ● Gemini 5h 94% 4h5m
+󱔐 Ctx 412.9k/512k 79%   󰚩 73.9M                                     󱐋 159 tok/s   󰔟 6.1s
 
-# Phone landscape / tablet (90 cols -> 2 balanced full-width lines)
-󰉋 agy-statusline   main +42 -7  ✦ Gemini 4 Neon(XH)   AUTO     󰚩 135.2k  󱔐 120.4k/1M 12%
-󱐋 115 tok/s  󰔟 TTFT 2.4s                      ● Opus 5h 76% 3h25m  ● Gemini 5h 94% 4h5m
+# Phone portrait SSH (62 cols -> 3 compact full-width rows)
+󰉋 agy-statusline   main +42 -7          ✦ Gemini 4 Neon(XH)
+● Opus 5h 76% 3h25m                     ● Gemini 5h 94% 4h5m
+󱔐 Ctx 412.9k/512k 79%  󰚩 73.9M           󱐋 159 tok/s  󰔟 6.1s
 
-# Phone portrait SSH (62 cols -> 3 balanced full-width lines)
-󰉋 agy-statusline   main +42 -7    ✦ Gemini 4 Neon(XH)   AUTO
-󰚩 135.2k  󱔐 120.4k/1M 12%            󱐋 115 tok/s  󰔟 TTFT 2.4s
-● Opus 5h 76% 3h25m                      ● Gemini 5h 94% 4h5m
-
-# Ultra-narrow SSH (48 cols -> 4 balanced full-width lines)
+# Ultra-narrow SSH (48 cols -> 4 compact rows)
 󰉋 agy-statusline                  main +42 -7
-✦ Gemini 4 Neon(XH)   AUTO            󰚩 135.2k
-󱔐 120.4k/1M 12%       󱐋 115 tok/s  󰔟 TTFT 2.4s
+✦ Gemini 4 Neon(XH)
 ● Opus 5h 76% 3h25m       ● Gemini 5h 94% 4h5m
+󱔐 412.9k/512k 79% 󰚩 73.9M   󱐋 159 tok/s 󰔟 6.1s
 ```
 
 ## Features
 
 - **Zero Dependencies & Zero Config**: Built strictly on Node.js built-ins (`node:*`). Works out of the box with sensible defaults and zero external network calls.
-- **Live `tok/s` & `TTFT` Telemetry**: Combines a real-time `agent_state` state machine, sub-millisecond tail parsing of `cli.log` SSE first-chunk timestamps, and `transcript.jsonl` cold-start fallback for accurate decode throughput (`tok/s`) and Time-To-First-Token (`TTFT`).
-- **Balanced Auto-Wrap & Edge Justification**: Dynamic-programming line breaking minimizes row count and avoids lonely trailing orphan items; every multi-item row aligns flush from left edge to right edge based on `agy`'s live `terminal_width`.
+- **Real-Time Usage, `tok/s` & `TTFT` Telemetry**: Reads live cumulative session tokens, real-time context occupancy, per-step decode throughput (`tok/s`), and exact Time-To-First-Token (`TTFT`) directly from local conversation SQLite WAL metadata with `transcript.jsonl` / `cli.log` fallbacks.
+- **Layered Dual-Edge Vertical Wing Layout**: Keeps static / low-churn workspace, model, and quota identity on top and high-frequency live metrics below; anchors every row to the far-left and far-right edges with one clean open center gap and dynamically tunes label density & inner spacing so left/right blocks stay vertically aligned across 2-row and 3-row screens.
 - **Accurate Terminal Width Engine**: Strips CSI/OSC/DCS/ESC ANSI sequences and measures grapheme clusters via `Intl.Segmenter` — accurately handling Nerd Font BMP & Supplementary PUA surrogate pairs, CJK/fullwidth characters, and Emoji/VS16 sequences.
 - **Native `agy` Quota Display**: Reads `agy`'s native `stdin.quota` buckets (`3p-5h`, `gemini-5h`, with weekly fallback and lightweight local snapshot cache) and renders dual-encoded status dots (`●` / `◐` / `○`) for colorblind-friendly glanceability.
-- **Smart Git & Worktree Awareness**: Cleanly hides branch segments outside Git repositories, supports fresh `git init` empty repos and detached HEADs, tracks the active linked worktree from `transcript.jsonl`, and computes `diff --numstat` (with `main...HEAD` / `master...HEAD` fallback).
-- **Refined 256-Color Dark Palette**: Clean typographic hierarchy without vertical bars, dark-tinted mode pills (`AUTO`, `PLAN`, `YOLO`, `EDITS`), and graceful 16-color / Unicode / ASCII fallbacks.
+- **Real-Time Git & Worktree Awareness**: Cleanly hides branch segments outside Git repositories, supports fresh `git init` empty repos and detached HEADs, tracks the most recently active linked worktree, and counts live staged, unstaged, and untracked text file line diffs (with `main...HEAD` / `master...HEAD` fallback).
+- **Refined 256-Color Dark Palette**: Clean typographic hierarchy without vertical bars, dark-tinted mode pills (`PLAN`, `YOLO`, `EDITS`), and graceful 16-color / Unicode / ASCII fallbacks.
 
 ## Quick Install / Update (macOS & Linux)
 
@@ -113,7 +111,7 @@ Key `display` options:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `singleLine` | `true` | Keep 1 line on wide terminals and auto-wrap when narrow; `false` always splits identity & metrics rows |
+| `singleLine` | `false` | Layered dual-edge layout by default (static top / dynamic bottom); set `true` for classic single-line auto-wrap |
 | `autoWrap` | `true` | Dynamically wrap rows using `agy`'s live `terminal_width` |
 | `justify` | `true` | Anchor multi-item rows flush left-to-right (eliminates dead right whitespace) |
 | `separator` | `"space"` | Segment separator style: `"space"` (default, no pipes), `"dot"` (`·`), or `"pipe"` (`│`) |
@@ -124,7 +122,7 @@ Key `display` options:
 | `showCurrentDir` | `true` | Show workspace directory name |
 | `showGitBranch` | `true` | Show Git branch and `+added -deleted` line counts (hidden outside Git repos) |
 | `showModel` | `true` | Show simplified model name (e.g. `Gemini 4 Neon(XH)`) |
-| `showMode` | `true` | Show tinted mode pill (`AUTO` / `PLAN` / `YOLO` / `EDITS`) |
+| `showMode` | `true` | Show tinted mode pill for explicit special modes (`PLAN` / `YOLO` / `EDITS`) |
 | `showSubagents` | `true` | Show count of currently running subagents |
 | `showPlan` | `false` | Show subscription plan tier |
 | `showUsername` | `false` | Show account/system username |

@@ -179,6 +179,31 @@ describe('getGitInfo', () => {
     // Clean up worktree before directory teardown
     git(mainRepo, 'worktree', 'remove', '--force', wtDir);
   });
+
+  it('counts untracked new text files in real time while ignoring binary and gitignored files', () => {
+    const repo = path.join(rootTmp, 'untracked-repo');
+    fs.mkdirSync(repo, { recursive: true });
+    git(repo, 'init', '-b', 'main');
+    fs.writeFileSync(path.join(repo, '.gitignore'), '*.log\nignored-dir/\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'base.js'), 'line1\nline2\n', 'utf8');
+    git(repo, 'add', '.gitignore', 'base.js');
+    git(repo, 'commit', '-m', 'init');
+
+    // Modify tracked file (+2 -1) AND create untracked text file (+4), untracked binary, and ignored log
+    fs.writeFileSync(path.join(repo, 'base.js'), 'line1\nchanged1\nchanged2\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'brand-new.js'), 'a\nb\nc\nd', 'utf8'); // 4 lines without trailing newline
+    fs.writeFileSync(path.join(repo, 'raw.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    fs.writeFileSync(path.join(repo, 'debug.log'), 'ignored\n'.repeat(50), 'utf8');
+
+    const info = getGitInfo(repo);
+    assert.equal(info.branch, 'main');
+    assert.deepEqual(info.gitDiff, { added: 6, deleted: 1 });
+
+    // Deleting the untracked file reflects immediately on the next call
+    fs.unlinkSync(path.join(repo, 'brand-new.js'));
+    const afterDelete = getGitInfo(repo);
+    assert.deepEqual(afterDelete.gitDiff, { added: 2, deleted: 1 });
+  });
 });
 
 describe('resolveQuota', () => {
@@ -384,7 +409,7 @@ describe('config layering and deepMerge', () => {
     const badPath = path.join(tmpDir, 'bad.json');
     fs.writeFileSync(badPath, '{ not valid json');
     const cfg = loadConfig(tmpDir, { userConfigPath: badPath, projectConfigPath: null });
-    assert.equal(cfg.display.singleLine, true);
+    assert.equal(cfg.display.singleLine, false);
     assert.equal(cfg.display.justify, true);
   });
 });

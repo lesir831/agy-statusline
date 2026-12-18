@@ -5,6 +5,7 @@ import path from 'node:path';
 import { getAntigravityDir, getUserConfigPath, loadConfig } from '../src/config.js';
 import { getGitInfo } from '../src/git.js';
 import { parseTranscript } from '../src/transcript.js';
+import { readConversationUsage } from '../src/gen-metadata.js';
 import { getPerformanceMetrics } from '../src/telemetry.js';
 import { resolveQuota } from '../src/quota.js';
 import { renderStatusline } from '../src/render.js';
@@ -173,7 +174,7 @@ function runPreview(argv) {
     cwd: gitInfo.gitCwd,
     workspace: { current_dir: gitInfo.gitCwd },
     model: { display_name: 'Gemini 4 Neon (XHigh)' },
-    cycle_mode: 'auto',
+    cycle_mode: 'yolo',
     subagents: [{ status: 'running' }],
     context_window: {
       total_input_tokens: 92_400,
@@ -260,6 +261,7 @@ async function runDefault() {
     const config = loadConfig(cwd);
     const transcript = parseTranscript(transcriptPath);
     const gitInfo = getGitInfo(cwd, transcript.rawContent);
+    const liveUsage = readConversationUsage(agyData, { transcriptPath }) || transcript.liveUsage || null;
     const telemetry = getPerformanceMetrics(agyData, transcript, { transcriptPath });
     const quota = resolveQuota(agyData, {
       quotaWindows: config.display?.quotaWindows,
@@ -271,6 +273,7 @@ async function runDefault() {
       transcript,
       telemetry,
       quota,
+      liveUsage,
       config,
     });
 

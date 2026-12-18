@@ -376,6 +376,245 @@ export function isCleanDecodeStep(decoded) {
   return decoded.streamDurationMs >= MIN_NON_REASONING_STREAM_MS;
 }
 
+const STEP_TYPE_PLANNER_RESPONSE = 15;
+const STEP_TYPE_CHECKPOINT = 23;
+
+function decodeUsageSubmessage(buf) {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let visibleOutputTokens = 0;
+  let reasoningTokens = 0;
+  let sawAny = false;
+
+  for (const u of decodeProtoFields(buf)) {
+    if (u.wireType !== 0) continue;
+    if (u.fieldNum === 2) { inputTokens = u.value; sawAny = true; }
+    else if (u.fieldNum === 3) { outputTokens = u.value; sawAny = true; }
+    else if (u.fieldNum === 5) { cacheReadTokens = u.value; sawAny = true; }
+    else if (u.fieldNum === 9) { visibleOutputTokens = u.value; sawAny = true; }
+    else if (u.fieldNum === 10) { reasoningTokens = u.value; sawAny = true; }
+  }
+
+  if (!sawAny) return null;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    visibleOutputTokens,
+    reasoningTokens,
+  };
+}
+
+/**
+ * Decode token usage submessage (`meta.9`) from an Antigravity `steps.metadata` protobuf blob.
+ *
+ * @param {Uint8Array|Buffer} data
+ * @returns {{
+ *   inputTokens: number,
+ *   outputTokens: number,
+ *   cacheReadTokens: number,
+ *   visibleOutputTokens: number,
+ *   reasoningTokens: number,
+ * }|null}
+ */
+export function decodeStepUsageBlob(data) {
+  if (!data || typeof data.length !== 'number' || data.length === 0) {
+    return null;
+  }
+  const bytes = data instanceof Uint8Array ? data : Buffer.from(data);
+  for (const field of decodeProtoFields(bytes)) {
+    if (field.fieldNum === 9 && field.wireType === 2) {
+      return decodeUsageSubmessage(field.slice);
+    }
+  }
+  return null;
+}
+
+function readStepUsageRowsViaNodeSqlite(dbPath) {
+  const DatabaseSync = getDatabaseSync();
+  if (!DatabaseSync) return null;
+
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const stmt = db.prepare(
+        `SELECT idx, step_type, metadata FROM steps WHERE step_type IN (${STEP_TYPE_PLANNER_RESPONSE}, ${STEP_TYPE_CHECKPOINT}) AND metadata IS NOT NULL ORDER BY idx ASC`,
+      );
+      const rows = stmt.all();
+      if (rows.length > 0) {
+        return {
+          source: 'steps',
+          rows: rows
+            .filter((r) => r && r.metadata && typeof r.metadata.length === 'number')
+            .map((r) => ({ idx: Number(r.idx), stepType: Number(r.step_type), data: r.metadata })),
+        };
+      }
+    } catch {
+      // `steps` table missing in synthetic/legacy DB -> fall back to `gen_metadata`
+    }
+
+    const gStmt = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC');
+    const gRows = gStmt.all();
+    return {
+      source: 'gen_metadata',
+      rows: gRows
+        .filter((r) => r && r.data && typeof r.data.length === 'number')
+        .map((r) => ({ idx: Number(r.idx), stepType: STEP_TYPE_PLANNER_RESPONSE, data: r.data })),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+}
+
+function readStepUsageRowsViaSqliteCli(dbPath) {
+  const runQuery = (sql) => {
+    try {
+      return execFileSync(
+        'sqlite3',
+        ['-readonly', '-batch', '-noheader', '-separator', '|', dbPath, sql],
+        { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+    } catch {
+      return null;
+    }
+  };
+
+  const stepsOut = runQuery(
+    `SELECT idx, step_type, hex(metadata) FROM steps WHERE step_type IN (${STEP_TYPE_PLANNER_RESPONSE}, ${STEP_TYPE_CHECKPOINT}) AND metadata IS NOT NULL ORDER BY idx ASC;`,
+  );
+  if (stepsOut && stepsOut.trim()) {
+    const rows = [];
+    for (const line of stepsOut.split('\n')) {
+      if (!line) continue;
+      const parts = line.split('|');
+      if (parts.length < 3) continue;
+      const idx = Number.parseInt(parts[0], 10);
+      const stepType = Number.parseInt(parts[1], 10);
+      const hex = parts[2].trim();
+      if (!Number.isFinite(idx) || !Number.isFinite(stepType) || !hex || hex.length % 2 !== 0) continue;
+      rows.push({ idx, stepType, data: Buffer.from(hex, 'hex') });
+    }
+    if (rows.length > 0) {
+      return { source: 'steps', rows };
+    }
+  }
+
+  const genOut = runQuery('SELECT idx, hex(data) FROM gen_metadata ORDER BY idx ASC;');
+  if (genOut && genOut.trim()) {
+    const rows = [];
+    for (const line of genOut.split('\n')) {
+      if (!line) continue;
+      const sep = line.indexOf('|');
+      if (sep <= 0) continue;
+      const idx = Number.parseInt(line.slice(0, sep), 10);
+      const hex = line.slice(sep + 1).trim();
+      if (!Number.isFinite(idx) || !hex || hex.length % 2 !== 0) continue;
+      rows.push({ idx, stepType: STEP_TYPE_PLANNER_RESPONSE, data: Buffer.from(hex, 'hex') });
+    }
+    return { source: 'gen_metadata', rows };
+  }
+
+  return null;
+}
+
+/**
+ * Collect real-time cumulative session token consumption and latest context occupancy
+ * directly from the local Antigravity conversation SQLite WAL database (`steps.metadata`
+ * with `gen_metadata` fallback).
+ *
+ * Updates live on disk immediately after every LLM step even during multi-step `working`
+ * turns or immediately after resuming a conversation.
+ *
+ * @param {Record<string, any>|null} agyData
+ * @param {Object} [options={}]
+ * @returns {{
+ *   session: {
+ *     inputTokens: number,
+ *     outputTokens: number,
+ *     cacheReadTokens: number,
+ *     totalTokens: number,
+ *     stepCount: number,
+ *   },
+ *   latestContext: {
+ *     stepIndex: number,
+ *     inputTokens: number,
+ *     cacheReadTokens: number,
+ *     outputTokens: number,
+ *     used: number,
+ *   }|null,
+ *   postCompaction: boolean,
+ * }|null}
+ */
+export function readConversationUsage(agyData = null, options = {}) {
+  const dbPath = resolveConversationDbPath(agyData, options);
+  if (!dbPath) return null;
+
+  const result = readStepUsageRowsViaNodeSqlite(dbPath) ?? readStepUsageRowsViaSqliteCli(dbPath);
+  if (!result || !Array.isArray(result.rows) || result.rows.length === 0) {
+    return null;
+  }
+
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let stepCount = 0;
+  let latestContext = null;
+  let lastPlannerIdx = -1;
+  let lastCheckpointIdx = -1;
+
+  for (const row of result.rows) {
+    const u = result.source === 'steps'
+      ? decodeStepUsageBlob(row.data)
+      : decodeGenMetadataBlob(row.data);
+    if (!u) continue;
+
+    const inp = u.inputTokens || 0;
+    const out = u.outputTokens || 0;
+    const cache = u.cacheReadTokens || 0;
+    if (inp === 0 && out === 0 && cache === 0) continue;
+
+    inputTokens += inp;
+    outputTokens += out;
+    cacheReadTokens += cache;
+    stepCount += 1;
+
+    if (row.stepType === STEP_TYPE_CHECKPOINT) {
+      lastCheckpointIdx = row.idx;
+    } else if (inp > 0 || cache > 0) {
+      lastPlannerIdx = row.idx;
+      latestContext = {
+        stepIndex: row.idx,
+        inputTokens: inp,
+        cacheReadTokens: cache,
+        outputTokens: out,
+        used: inp + cache,
+      };
+    }
+  }
+
+  if (stepCount === 0) return null;
+
+  return {
+    session: {
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      totalTokens: inputTokens + outputTokens + cacheReadTokens,
+      stepCount,
+    },
+    latestContext,
+    postCompaction: lastCheckpointIdx > lastPlannerIdx,
+  };
+}
+
 /**
  * Extract native TTFT and decode speed (`tok/s`) directly from the conversation's
  * local `gen_metadata` table, matching standard decode throughput (`out / (total - ttft)`):

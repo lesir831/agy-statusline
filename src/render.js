@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getCacheDir } from './config.js';
 import { DEFAULT_WRAP_MARGIN, resolveTerminalWidth } from './width.js';
-import { layoutSegments } from './layout.js';
+import { layoutSegments, layoutDualEdge } from './layout.js';
 import { resolveTheme } from './theme.js';
 import {
   simplifyModelName,
@@ -393,6 +393,7 @@ export function renderStatusline({
   transcript = null,
   telemetry = null,
   quota = null,
+  liveUsage = null,
   config = {},
   now = Date.now(),
   cacheDir = undefined,
@@ -402,7 +403,7 @@ export function renderStatusline({
   const display = safeConfig.display || {};
   const thresholds = safeConfig.thresholds || {};
 
-  const singleLine = display.singleLine !== false;
+  const singleLine = display.singleLine === true;
   const autoWrap = display.autoWrap !== false;
   const justify = display.justify !== false;
   const separatorStyle = display.separator || 'space';
@@ -456,11 +457,11 @@ export function renderStatusline({
   };
 
   const formatModeBadge = (rawMode) => {
+    if (!rawMode || rawMode === 'auto' || rawMode === 'default') {
+      return null;
+    }
     if (rawMode === 'yolo' || rawMode === 'bypass' || rawMode === 'dangerously-skip-permissions') {
       return use256 ? `${colors.pillYolo} YOLO ${reset}` : `${colors.red}${bold}[YOLO]${reset}`;
-    }
-    if (rawMode === 'auto') {
-      return use256 ? `${colors.pillAuto} AUTO ${reset}` : `${colors.yellow}${bold}[AUTO]${reset}`;
     }
     if (rawMode === 'plan') {
       return use256 ? `${colors.pillPlan} PLAN ${reset}` : `${colors.magenta}${bold}[PLAN]${reset}`;
@@ -472,14 +473,14 @@ export function renderStatusline({
     return use256 ? `${colors.pillDefault} ${label} ${reset}` : `${colors.yellow}${bold}[${label}]${reset}`;
   };
 
-  // --- Identity row: workspace + model ---
-  const identitySegments = [];
+  // --- Band 1: Static / low-churn workspace & model identity (always top row) ---
+  const staticSegments = [];
 
   if (showUsername) {
     const rawUser = display.username || safeAgyData.username || process.env.USER || process.env.USERNAME || '';
     const username = sanitizeTerminalText(rawUser, 80);
     if (username) {
-      identitySegments.push({
+      staticSegments.push({
         group: 'workspace',
         text: `${colors.cyan}${username}${reset}`,
       });
@@ -489,7 +490,7 @@ export function renderStatusline({
   if (showCurrentDir) {
     const dirName = sanitizeTerminalText(resolveDirName(gitInfo, safeAgyData), 80);
     if (dirName) {
-      identitySegments.push({
+      staticSegments.push({
         group: 'workspace',
         text: `${colors.blue}${icons.dir}${bold}${dirName}${reset}`,
       });
@@ -508,7 +509,7 @@ export function renderStatusline({
         if (deleted > 0) diffParts.push(`${colors.red}-${deleted}${reset}`);
         diffSuffix = ` ${diffParts.join(' ')}`;
       }
-      identitySegments.push({
+      staticSegments.push({
         group: 'workspace',
         text: `${colors.magenta}${icons.branch}${branchName}${reset}${diffSuffix}`,
       });
@@ -516,54 +517,61 @@ export function renderStatusline({
   }
 
   const rawModelName = safeAgyData.model?.display_name || safeAgyData.model?.id || 'Unknown Model';
+  const rawMode = showMode ? String(safeAgyData.cycle_mode || safeAgyData.mode || '').trim().toLowerCase() : '';
+  const modeBadge = showMode ? formatModeBadge(rawMode) : null;
+
+  const hasWordIcon = (icon) => /[A-Za-z]/.test(icon);
+
   if (showModel) {
     const modelName = sanitizeTerminalText(simplifyModelName(rawModelName), 80);
     if (modelName) {
-      identitySegments.push({
+      const baseModelText = `${colors.green}${glyphs.spark} ${bold}${modelName}${reset}`;
+      const standardText = modeBadge ? `${baseModelText}  ${modeBadge}` : baseModelText;
+      const compactText = modeBadge ? `${baseModelText} ${modeBadge}` : baseModelText;
+      staticSegments.push({
+        id: 'model',
         group: 'model',
-        text: `${colors.green}${glyphs.spark} ${bold}${modelName}${reset}`,
+        text: standardText,
+        variants: modeBadge
+          ? [
+            { text: standardText, tier: 'standard', penalty: 0 },
+            { text: compactText, tier: 'compact', penalty: 1 },
+          ]
+          : [{ text: standardText, tier: 'standard', penalty: 0 }],
+      });
+    } else if (modeBadge) {
+      staticSegments.push({
+        id: 'mode',
+        group: 'model',
+        text: modeBadge,
       });
     }
-  }
-
-  if (showMode) {
-    const rawMode = String(safeAgyData.cycle_mode || safeAgyData.mode || '').trim().toLowerCase();
-    if (rawMode) {
-      identitySegments.push({
-        group: 'model',
-        text: formatModeBadge(rawMode),
-      });
-    }
-  }
-
-  if (showSubagents) {
-    const subagents = Array.isArray(safeAgyData.subagents) ? safeAgyData.subagents : [];
-    const runningCount = subagents.filter((s) => s && s.status === 'running').length;
-    if (runningCount > 0) {
-      identitySegments.push({
-        group: 'model',
-        text: `${colors.magenta}${icons.model}${bold}${runningCount}${reset} ${colors.muted}sub${reset}`,
-      });
-    }
+  } else if (modeBadge) {
+    staticSegments.push({
+      id: 'mode',
+      group: 'model',
+      text: modeBadge,
+    });
   }
 
   if (showPlan) {
     const plan = sanitizeTerminalText(safeAgyData.plan_tier || safeAgyData.plan || 'Free', 80);
     if (plan) {
-      identitySegments.push({
+      staticSegments.push({
         group: 'model',
         text: `${colors.magenta}${plan}${reset}`,
       });
     }
   }
 
-  // --- Metrics row: usage + perf + quota + meta ---
-  const metricsSegments = [];
+  // --- Band 2: Dynamic real-time metrics (usage + perf + subagents + cost) ---
+  const dynamicSegments = [];
 
   const usage = safeAgyData.context_window || {};
   const agyCurrentUsage = usage.current_usage || {};
   const transcriptUsage = transcript?.usage || {};
   const transcriptCurrentUsage = transcriptUsage.current_usage || {};
+  const effectiveLive = liveUsage || transcript?.liveUsage || null;
 
   const totalInput = firstFiniteNumber(usage.total_input_tokens, transcriptUsage.total_input_tokens) ?? 0;
   const totalOutput = firstFiniteNumber(usage.total_output_tokens, transcriptUsage.total_output_tokens) ?? 0;
@@ -571,9 +579,57 @@ export function renderStatusline({
     model: safeAgyData.model?.id || safeAgyData.model?.display_name || '',
     cacheDir,
   });
-  const ctxUsed = ctxResolved.used;
+
+  // Prefer real-time SQLite/transcript latest prompt footprint (`in + cache`) unless
+  // a compaction checkpoint just ran and stdin already reflects the smaller compacted window.
+  let ctxUsed = ctxResolved.used;
   const ctxLimit = ctxResolved.limit;
-  const ctxPercent = ctxResolved.percent;
+  let ctxPercent = ctxResolved.percent;
+  const liveCtx = effectiveLive?.latestContext;
+  if (liveCtx && typeof liveCtx.used === 'number' && liveCtx.used > 0) {
+    const stdinReflectsCompaction =
+      effectiveLive.postCompaction === true &&
+      totalInput > 0 &&
+      totalInput < liveCtx.used * 0.6;
+    if (!stdinReflectsCompaction) {
+      ctxUsed = liveCtx.used;
+      if (ctxLimit > 0) {
+        ctxPercent = Math.min(100, (ctxUsed / ctxLimit) * 100);
+      }
+    }
+  }
+
+  if (showContext) {
+    const ctxStatusColor = ctxPercent > critUsagePct
+      ? colors.red
+      : ctxPercent > warnUsagePct
+        ? colors.yellow
+        : colors.cyan;
+    const ctxPctStr = `${Math.round(ctxPercent)}%`;
+    const ctxUsedStr = formatTokens(ctxUsed);
+    const ctxLimStr = formatWindowSize(ctxLimit);
+    const ctxBar = showProgressBars ? ` ${createSlimBar(ctxPercent, ctxStatusColor, 5)}` : '';
+    const ctxValue = `${colors.text}${ctxUsedStr}${colors.muted}/${ctxLimStr}${reset}${ctxBar} ${ctxStatusColor}${bold}${ctxPctStr}${reset}`;
+    const ctxWordIcon = hasWordIcon(icons.ctx);
+    const ctxStandard = ctxWordIcon
+      ? `${colors.cyan}${icons.ctx}${ctxValue}`
+      : `${colors.cyan}${icons.ctx}${colors.muted}Ctx ${reset}${ctxValue}`;
+    const ctxCompact = `${colors.cyan}${icons.ctx}${ctxValue}`;
+    const ctxExpanded = ctxWordIcon
+      ? `${colors.cyan}context ${ctxValue}`
+      : `${colors.cyan}${icons.ctx}${colors.muted}Context ${reset}${ctxValue}`;
+
+    dynamicSegments.push({
+      id: 'context',
+      group: 'usage',
+      text: ctxStandard,
+      variants: [
+        { text: ctxStandard, tier: 'standard', penalty: 0 },
+        { text: ctxCompact, tier: 'compact', penalty: 2 },
+        { text: ctxExpanded, tier: 'expanded', penalty: 2 },
+      ],
+    });
+  }
 
   if (showTokenBar) {
     const cacheRead = firstFiniteNumber(
@@ -609,27 +665,35 @@ export function renderStatusline({
       displayIn = Math.max(0, inTokens - maxHistCache);
     }
 
-    const tokenTotal = displayIn + totalOutput + displayCache;
-    metricsSegments.push({
-      group: 'usage',
-      text: `${colors.cyan}${icons.token}${reset}${colors.text}${formatTokens(tokenTotal)}${reset}`,
-    });
-  }
+    const stdinTokenTotal = displayIn + totalOutput + displayCache;
+    const liveSessionTotal = (
+      effectiveLive?.session &&
+      typeof effectiveLive.session.totalTokens === 'number' &&
+      effectiveLive.session.totalTokens > 0
+    )
+      ? effectiveLive.session.totalTokens
+      : 0;
+    const tokenTotal = Math.max(liveSessionTotal, stdinTokenTotal);
 
-  if (showContext) {
-    const ctxStatusColor = ctxPercent > critUsagePct
-      ? colors.red
-      : ctxPercent > warnUsagePct
-        ? colors.yellow
-        : colors.cyan;
-    const ctxPctStr = `${Math.round(ctxPercent)}%`;
-    const ctxCountStr = `${colors.cyan}${icons.ctx}${colors.text}${formatTokens(ctxUsed)}${colors.muted}/${formatWindowSize(ctxLimit)}${reset}`;
-    const ctxText = showProgressBars
-      ? `${ctxCountStr} ${createSlimBar(ctxPercent, ctxStatusColor, 5)} ${ctxStatusColor}${bold}${ctxPctStr}${reset}`
-      : `${ctxCountStr} ${ctxStatusColor}${bold}${ctxPctStr}${reset}`;
-    metricsSegments.push({
+    const tokStr = formatTokens(tokenTotal);
+    const tokWordIcon = hasWordIcon(icons.token);
+    const tokStandard = tokWordIcon
+      ? `${colors.cyan}tokens ${reset}${colors.text}${tokStr}${reset}`
+      : `${colors.cyan}${icons.token}${colors.muted}Tokens ${reset}${colors.text}${tokStr}${reset}`;
+    const tokMid = tokWordIcon
+      ? `${colors.cyan}${icons.token}${reset}${colors.text}${tokStr}${reset}`
+      : `${colors.cyan}${icons.token}${colors.muted}Tok ${reset}${colors.text}${tokStr}${reset}`;
+    const tokCompact = `${colors.cyan}${icons.token}${reset}${colors.text}${tokStr}${reset}`;
+
+    dynamicSegments.push({
+      id: 'tokens',
       group: 'usage',
-      text: ctxText,
+      text: tokStandard,
+      variants: [
+        { text: tokStandard, tier: 'standard', penalty: 0 },
+        { text: tokMid, tier: 'compact', penalty: 1.5 },
+        { text: tokCompact, tier: 'minimal', penalty: 2.5 },
+      ],
     });
   }
 
@@ -638,9 +702,19 @@ export function renderStatusline({
     const speedVal = formatSpeedValue(speed);
     if (speedVal) {
       const speedColor = speed >= 80 ? colors.green : speed >= 30 ? colors.yellow : colors.red;
-      metricsSegments.push({
+      const spdWordIcon = hasWordIcon(icons.speed);
+      const spdStandard = spdWordIcon
+        ? `${speedColor}${icons.speed}${bold}${speedVal}${reset} ${colors.muted}tok/s${reset}`
+        : `${speedColor}${icons.speed}${colors.muted}Speed ${reset}${speedColor}${bold}${speedVal}${reset} ${colors.muted}tok/s${reset}`;
+      const spdCompact = `${speedColor}${icons.speed}${bold}${speedVal}${reset} ${colors.muted}tok/s${reset}`;
+      dynamicSegments.push({
+        id: 'speed',
         group: 'perf',
-        text: `${speedColor}${icons.speed}${bold}${speedVal}${reset} ${colors.muted}tok/s${reset}`,
+        text: spdStandard,
+        variants: [
+          { text: spdStandard, tier: 'standard', penalty: 0 },
+          { text: spdCompact, tier: 'compact', penalty: 2 },
+        ],
       });
     }
   }
@@ -650,12 +724,53 @@ export function renderStatusline({
     const ttftStr = formatTtft(ttftMs);
     if (ttftStr) {
       const ttftColor = ttftMs < 3000 ? colors.green : ttftMs <= 8000 ? colors.yellow : colors.red;
-      metricsSegments.push({
+      const ttftStandard = `${ttftColor}${icons.ttft}${colors.muted}TTFT ${reset}${ttftColor}${bold}${ttftStr}${reset}`;
+      const ttftCompact = icons.ttft
+        ? `${ttftColor}${icons.ttft}${bold}${ttftStr}${reset}`
+        : ttftStandard;
+      dynamicSegments.push({
+        id: 'ttft',
         group: 'perf',
-        text: `${ttftColor}${icons.ttft}${colors.muted}TTFT ${reset}${ttftColor}${bold}${ttftStr}${reset}`,
+        text: ttftStandard,
+        variants: [
+          { text: ttftStandard, tier: 'standard', penalty: 0 },
+          { text: ttftCompact, tier: 'compact', penalty: 2 },
+        ],
       });
     }
   }
+
+  if (showSubagents) {
+    const subagents = Array.isArray(safeAgyData.subagents) ? safeAgyData.subagents : [];
+    const runningCount = subagents.filter((s) => s && s.status === 'running').length;
+    if (runningCount > 0) {
+      dynamicSegments.push({
+        id: 'subagents',
+        group: 'perf',
+        movable: true,
+        text: `${colors.magenta}${icons.model}${bold}${runningCount}${reset} ${colors.muted}sub${reset}`,
+      });
+    }
+  }
+
+  if (showCost) {
+    const rawCost = firstFiniteNumber(
+      safeAgyData.cost?.total_usd,
+      safeAgyData.cost?.total_cost_usd,
+      safeAgyData.total_usd,
+    );
+    if (rawCost !== undefined && rawCost >= 0) {
+      dynamicSegments.push({
+        id: 'cost',
+        group: 'meta',
+        movable: true,
+        text: `${colors.muted}${formatUsd(rawCost)}${reset}`,
+      });
+    }
+  }
+
+  // --- Band 1b: Slow-changing quotas (joins Row 1 when wide, stacks cleanly below when narrow) ---
+  const slowSegments = [];
 
   if (showQuota && Array.isArray(quota?.items) && quota.items.length > 0) {
     for (const item of quota.items) {
@@ -668,6 +783,7 @@ export function renderStatusline({
       const pctColor = isCrit ? colors.red : isWarn ? colors.yellow : colors.green;
       const statusDot = isCrit ? glyphs.dotEmpty : isWarn ? glyphs.dotHalf : glyphs.dotFull;
       const label = sanitizeTerminalText(item.label || item.id || 'Quota', 30);
+      const shortLabel = label.replace(/\s+5h$/i, '');
       const bar = showProgressBars ? ` ${createSlimBar(pct, pctColor, 4)}` : '';
 
       let secsLeft = null;
@@ -685,9 +801,18 @@ export function renderStatusline({
         ? ` ${colors.muted}${formatDuration(secsLeft)}${reset}`
         : '';
 
-      metricsSegments.push({
+      const quotaStandard = `${pctColor}${statusDot}${reset} ${colors.subtext}${label}${reset}${bar} ${pctColor}${bold}${pct}%${reset}${timeStr}`;
+      const quotaCompact = `${pctColor}${statusDot}${reset} ${colors.subtext}${shortLabel}${reset}${bar} ${pctColor}${bold}${pct}%${reset}${timeStr}`;
+      slowSegments.push({
+        id: `quota:${item.id || label}`,
         group: 'quota',
-        text: `${pctColor}${statusDot}${reset} ${colors.subtext}${label}${reset}${bar} ${pctColor}${bold}${pct}%${reset}${timeStr}`,
+        text: quotaStandard,
+        variants: shortLabel !== label
+          ? [
+            { text: quotaStandard, tier: 'standard', penalty: 0 },
+            { text: quotaCompact, tier: 'compact', penalty: 2 },
+          ]
+          : [{ text: quotaStandard, tier: 'standard', penalty: 0 }],
       });
     }
   }
@@ -705,25 +830,11 @@ export function renderStatusline({
         const h = Math.floor(secsLeft / 3600);
         const m = Math.floor((secsLeft % 3600) / 60);
         const warnIcon = theme.unicode ? '⚠️ ' : '[!] ';
-        metricsSegments.push({
+        slowSegments.push({
           group: 'quota',
           text: `${colors.red}${warnIcon}Image Quota Exhausted (${pad(h)}h${pad(m)}m)${reset}`,
         });
       }
-    }
-  }
-
-  if (showCost) {
-    const rawCost = firstFiniteNumber(
-      safeAgyData.cost?.total_usd,
-      safeAgyData.cost?.total_cost_usd,
-      safeAgyData.total_usd,
-    );
-    if (rawCost !== undefined && rawCost >= 0) {
-      metricsSegments.push({
-        group: 'meta',
-        text: `${colors.muted}${formatUsd(rawCost)}${reset}`,
-      });
     }
   }
 
@@ -732,23 +843,24 @@ export function renderStatusline({
   const maxWidth = terminalWidth !== null ? Math.max(1, terminalWidth - wrapMargin) : null;
 
   let lines;
-  if (maxWidth !== null) {
-    if (singleLine) {
-      const allSegments = [...identitySegments, ...metricsSegments];
+  if (singleLine) {
+    const allSegments = [...staticSegments, ...dynamicSegments, ...slowSegments];
+    if (maxWidth !== null) {
       lines = layoutSegments(allSegments, divider, maxWidth, { justify });
     } else {
-      lines = [
-        ...layoutSegments(identitySegments, divider, maxWidth, { justify }),
-        ...layoutSegments(metricsSegments, divider, maxWidth, { justify }),
-      ];
+      const combined = allSegments.map((s) => s.text).join(divider);
+      lines = combined ? [combined] : [];
     }
-  } else if (singleLine) {
-    const combined = [...identitySegments, ...metricsSegments].map((s) => s.text).join(divider);
-    lines = combined ? [combined] : [];
   } else {
-    const line1 = identitySegments.map((s) => s.text).join(divider);
-    const line2 = metricsSegments.map((s) => s.text).join(divider);
-    lines = [line1, line2].filter(Boolean);
+    const laidOut = layoutDualEdge({
+      staticItems: staticSegments,
+      slowItems: slowSegments,
+      dynamicItems: dynamicSegments,
+      sep: divider,
+      maxWidth,
+      justify,
+    });
+    lines = laidOut.lines;
   }
 
   return lines.join('\n');

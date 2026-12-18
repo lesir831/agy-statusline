@@ -78,9 +78,15 @@ export function simplifyModelName(name) {
  */
 export function formatTokens(n) {
   if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 999_950_000) {
+    let str = (n / 1_000_000_000).toFixed(1);
+    if (str.endsWith('.0')) str = str.slice(0, -2);
+    return `${str}B`;
+  }
   if (n >= 999_950) {
     let str = (n / 1_000_000).toFixed(1);
     if (str.endsWith('.0')) str = str.slice(0, -2);
+    if (str === '1000') return '1B';
     return `${str}M`;
   }
   if (n >= 999.5) {

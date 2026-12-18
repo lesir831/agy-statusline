@@ -7,12 +7,16 @@ import path from 'node:path';
 
 import {
   decodeGenMetadataBlob,
+  decodeStepUsageBlob,
   isCleanDecodeStep,
   resolveConversationDbPath,
   readGenMetadataRows,
+  readConversationUsage,
   readConversationTelemetry,
 } from '../src/gen-metadata.js';
 import { getPerformanceMetrics } from '../src/telemetry.js';
+import { renderStatusline } from '../src/render.js';
+import { stripAnsi } from '../src/width.js';
 
 function encodeVarint(num) {
   let val = BigInt(num);
@@ -380,5 +384,78 @@ describe('conversation SQLite gen_metadata integration', () => {
     assert.equal(isolatedTtft.model, 'gemini-4-carbon');
     assert.equal(isolatedTtft.ttftMs, null);
     assert.ok(Math.abs(isolatedTtft.speed - 125) < 1e-2);
+  });
+
+  it('collects real-time cumulative session tokens and latest context occupancy from SQLite steps WAL', (t) => {
+    if (!DatabaseSync) {
+      t.skip('node:sqlite unavailable on this Node runtime');
+      return;
+    }
+
+    const buildStepMeta = ({ inputTokens, outputTokens, cacheReadTokens }) => {
+      const u = [];
+      if (inputTokens > 0) u.push(fieldVarint(2, inputTokens));
+      if (outputTokens > 0) u.push(fieldVarint(3, outputTokens));
+      if (cacheReadTokens > 0) u.push(fieldVarint(5, cacheReadTokens));
+      return fieldBytes(9, Buffer.concat(u));
+    };
+
+    const dbPath = path.join(tmpDir, 'session-live-usage.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 3, metadata BLOB);');
+    const ins = db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)');
+
+    // Step 1 (PLANNER_RESPONSE): in=20k, cache=0, out=1.5k
+    ins.run(1, 15, buildStepMeta({ inputTokens: 20_000, outputTokens: 1_500, cacheReadTokens: 0 }));
+    // Step 2 (GENERIC tool): no usage
+    ins.run(2, 132, Buffer.alloc(0));
+    // Step 3 (PLANNER_RESPONSE): in=4k, cache=21.5k, out=2.5k -> live ctx = 25.5k, cumulative = 49.5k
+    ins.run(3, 15, buildStepMeta({ inputTokens: 4_000, outputTokens: 2_500, cacheReadTokens: 21_500 }));
+    db.close();
+
+    const usage1 = readConversationUsage(null, { conversationDbPath: dbPath });
+    assert.ok(usage1);
+    assert.equal(usage1.session.inputTokens, 24_000);
+    assert.equal(usage1.session.outputTokens, 4_000);
+    assert.equal(usage1.session.cacheReadTokens, 21_500);
+    assert.equal(usage1.session.totalTokens, 49_500);
+    assert.equal(usage1.latestContext.used, 25_500);
+    assert.equal(usage1.postCompaction, false);
+
+    // renderStatusline overrides stale stdin (0 tokens / 0 ctx) with live SQLite usage immediately
+    const rendered = stripAnsi(renderStatusline({
+      cacheDir: null,
+      agyData: {
+        cwd: '/workspace/demo',
+        terminal_width: 120,
+        model: { display_name: 'Gemini 4 Neon (XHigh)' },
+        context_window: {
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          context_window_size: 1_048_576,
+          used_percentage: 0,
+        },
+      },
+      liveUsage: usage1,
+    }));
+    assert.match(rendered, /25\.5k\/512k 5%/);
+    assert.match(rendered, /49\.5k/);
+
+    // Verify decodeStepUsageBlob directly and postCompaction flag after CHECKPOINT (type=23)
+    const cpBlob = buildStepMeta({ inputTokens: 5_000, outputTokens: 2_000, cacheReadTokens: 25_000 });
+    assert.deepEqual(decodeStepUsageBlob(cpBlob), {
+      inputTokens: 5_000,
+      outputTokens: 2_000,
+      cacheReadTokens: 25_000,
+      visibleOutputTokens: 0,
+      reasoningTokens: 0,
+    });
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(4, 23, cpBlob);
+    db2.close();
+
+    const usage2 = readConversationUsage(null, { conversationDbPath: dbPath });
+    assert.equal(usage2.postCompaction, true);
+    assert.equal(usage2.session.totalTokens, 49_500 + 32_000);
   });
 });

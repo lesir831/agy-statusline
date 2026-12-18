@@ -14,6 +14,7 @@ import {
   partitionBalanced,
   justifyRow,
   layoutSegments,
+  layoutDualEdge,
   wrapParts,
 } from '../src/layout.js';
 
@@ -286,5 +287,149 @@ describe('justifyRow & layoutSegments', () => {
     const wrapped = wrapParts(['alpha', 'beta', 'gamma'], '  ', 12);
     assert.deepEqual(wrapped, ['alpha  beta', 'gamma']);
     assert.deepEqual(wrapParts(['alpha', 'beta'], '  ', null), ['alpha  beta']);
+  });
+});
+
+describe('layoutDualEdge', () => {
+  const staticItems = [
+    { id: 'dir', text: '󰉋 agy-statusline', group: 'workspace' },
+    { id: 'branch', text: ' main +42 -7', group: 'workspace' },
+    { id: 'model', text: '✦ Gemini 4 Neon(XH)', group: 'model' },
+  ];
+  const slowItems = [
+    {
+      id: 'quota:opus',
+      group: 'quota',
+      text: '● Opus 5h 76% 3h25m',
+      variants: [
+        { text: '● Opus 5h 76% 3h25m', tier: 'standard', penalty: 0 },
+        { text: '● Opus 76% 3h25m', tier: 'compact', penalty: 2 },
+      ],
+    },
+    {
+      id: 'quota:gemini',
+      group: 'quota',
+      text: '● Gemini 5h 94% 4h5m',
+      variants: [
+        { text: '● Gemini 5h 94% 4h5m', tier: 'standard', penalty: 0 },
+        { text: '● Gemini 94% 4h5m', tier: 'compact', penalty: 2 },
+      ],
+    },
+  ];
+  const dynamicItems = [
+    {
+      id: 'context',
+      group: 'usage',
+      text: '󱔐 Ctx 412.9k/512k 79%',
+      variants: [
+        { text: '󱔐 Ctx 412.9k/512k 79%', tier: 'standard', penalty: 0 },
+        { text: '󱔐 412.9k/512k 79%', tier: 'compact', penalty: 2 },
+        { text: '󱔐 Context 412.9k/512k 79%', tier: 'expanded', penalty: 2 },
+      ],
+    },
+    {
+      id: 'tokens',
+      group: 'usage',
+      text: '󰚩 Tokens 73.9M',
+      variants: [
+        { text: '󰚩 Tokens 73.9M', tier: 'standard', penalty: 0 },
+        { text: '󰚩 Tok 73.9M', tier: 'compact', penalty: 1.5 },
+        { text: '󰚩 73.9M', tier: 'minimal', penalty: 2.5 },
+      ],
+    },
+    {
+      id: 'speed',
+      group: 'perf',
+      text: '󱐋 Speed 159 tok/s',
+      variants: [
+        { text: '󱐋 Speed 159 tok/s', tier: 'standard', penalty: 0 },
+        { text: '󱐋 159 tok/s', tier: 'compact', penalty: 2 },
+      ],
+    },
+    {
+      id: 'ttft',
+      group: 'perf',
+      text: '󰔟 TTFT 6.1s',
+      variants: [
+        { text: '󰔟 TTFT 6.1s', tier: 'standard', penalty: 0 },
+        { text: '󰔟 6.1s', tier: 'compact', penalty: 2 },
+      ],
+    },
+  ];
+
+  it('anchors every row to exact far-left (0) and far-right (maxWidth) with one center gap and vertically balanced wings across 2-row and 3-row widths', () => {
+    // Desktop widths -> 2-row dual-edge layout (Static+Slow top, Dynamic bottom)
+    for (const maxWidth of [163, 138, 118, 98]) {
+      const res = layoutDualEdge({ staticItems, slowItems, dynamicItems, maxWidth });
+      assert.equal(res.lines.length, 2, `maxWidth=${maxWidth} should render 2 rows`);
+
+      const row0 = stripAnsi(res.lines[0]);
+      const row1 = stripAnsi(res.lines[1]);
+
+      // Every row spans exact maxWidth (flush left at 0 AND flush right at maxWidth)
+      assert.equal(getDisplayWidth(row0), maxWidth, `maxWidth=${maxWidth} row0 must flush to maxWidth`);
+      assert.equal(getDisplayWidth(row1), maxWidth, `maxWidth=${maxWidth} row1 must flush to maxWidth`);
+      assert.ok(!row0.startsWith(' ') && !row0.endsWith(' '));
+      assert.ok(!row1.startsWith(' ') && !row1.endsWith(' '));
+
+      // Stable top / dynamic bottom separation
+      assert.ok(row0.includes('agy-statusline') && row0.includes('Gemini 4 Neon(XH)'));
+      assert.ok(row0.includes('Opus') && row0.includes('Gemini'));
+      assert.ok(!row0.includes('tok/s') && !row0.includes('412.9k/512k'));
+      assert.ok(row1.includes('412.9k/512k') && row1.includes('73.9M') && row1.includes('tok/s'));
+
+      // Verify ONLY TWO edge-anchored clusters (not 4 evenly spread columns):
+      // the single largest whitespace gap (center gap) must be substantially larger than any inner gap
+      for (const [idx, r] of [row0, row1].entries()) {
+        const gaps = (r.match(/ {2,}/g) || []).map((g) => g.length).sort((a, b) => b - a);
+        assert.ok(gaps.length >= 1, `maxWidth=${maxWidth} row${idx} must have a center gap`);
+        const centerGap = gaps[0];
+        const maxInnerGap = gaps[1] || 0;
+        assert.ok(
+          centerGap >= Math.max(4, maxInnerGap * 2),
+          `maxWidth=${maxWidth} row${idx} centerGap=${centerGap} must dominate innerGap=${maxInnerGap} (no 4-col spread)`,
+        );
+      }
+
+      // Vertical alignment of wing inner edges across rows
+      const rightSpread = Math.max(...res.rightWidths) - Math.min(...res.rightWidths);
+      assert.ok(rightSpread <= 6, `maxWidth=${maxWidth} right wing spread=${rightSpread} should stay tight`);
+    }
+
+    // Medium split pane & mobile SSH -> 3-row dual-edge layout (Static -> Slow -> Dynamic)
+    for (const maxWidth of [88, 60]) {
+      const res = layoutDualEdge({ staticItems, slowItems, dynamicItems, maxWidth });
+      assert.equal(res.lines.length, 3, `maxWidth=${maxWidth} should render 3 rows`);
+
+      const rows = res.lines.map(stripAnsi);
+      for (let i = 0; i < 3; i++) {
+        assert.equal(getDisplayWidth(rows[i]), maxWidth, `maxWidth=${maxWidth} row ${i} must flush to maxWidth`);
+      }
+
+      // Band order strictly Static -> Slow -> Dynamic
+      assert.ok(rows[0].includes('agy-statusline') && rows[0].includes('Gemini 4 Neon(XH)'));
+      assert.ok(rows[1].includes('Opus 5h') && rows[1].includes('Gemini 5h'));
+      assert.ok(rows[2].includes('412.9k/512k') && rows[2].includes('tok/s'));
+
+      // Right wing vertical alignment across all 3 rows should be nearly razor-straight (<= 2 cols spread)
+      const rightSpread = Math.max(...res.rightWidths) - Math.min(...res.rightWidths);
+      assert.ok(
+        rightSpread <= 2,
+        `maxWidth=${maxWidth} 3-row right wing widths ${JSON.stringify(res.rightWidths)} should align within <=2 cols`,
+      );
+    }
+  });
+
+  it('keeps Opus and Gemini quota label tiers consistent even on narrow multi-row screens', () => {
+    for (const maxWidth of [118, 88, 60, 46, 34]) {
+      const res = layoutDualEdge({ staticItems, slowItems, dynamicItems, maxWidth });
+      const plain = stripAnsi(res.lines.join('\n'));
+      const opusHas5h = plain.includes('Opus 5h');
+      const geminiHas5h = plain.includes('Gemini 5h');
+      assert.equal(opusHas5h, geminiHas5h, `maxWidth=${maxWidth} mixed Opus/Gemini 5h tiers:\n${plain}`);
+      for (const line of res.lines) {
+        assert.ok(getDisplayWidth(line) <= maxWidth, `maxWidth=${maxWidth} overflowed: ${getDisplayWidth(line)}`);
+      }
+    }
   });
 });

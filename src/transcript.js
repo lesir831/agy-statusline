@@ -90,6 +90,7 @@ export function parseTranscript(transcriptPath, options = {}) {
   const empty = {
     steps: 0,
     usage: null,
+    liveUsage: null,
     maxHistoricalCache: 0,
     imageExhausted: null,
     lastPlannerStep: null,
@@ -117,6 +118,13 @@ export function parseTranscript(transcriptPath, options = {}) {
   let pendingPlanner = null;
   let lastPlannerStep = null;
   const recentPlannerSteps = [];
+  let sumIn = 0;
+  let sumOut = 0;
+  let sumCache = 0;
+  let usageStepCount = 0;
+  let latestContext = null;
+  let lastPlannerUsageIdx = -1;
+  let lastCheckpointUsageIdx = -1;
 
   const recordCompletedStep = (stepObj) => {
     lastPlannerStep = stepObj;
@@ -247,6 +255,42 @@ export function parseTranscript(transcriptPath, options = {}) {
       }
     }
 
+    // Real-time flat token aggregation from PLANNER_RESPONSE / CHECKPOINT entries
+    if (
+      entry.status !== 'ERROR' &&
+      (entry.type === 'PLANNER_RESPONSE' || entry.type === 'CHECKPOINT')
+    ) {
+      const flatIn = typeof entry.input_tokens === 'number' && Number.isFinite(entry.input_tokens) && entry.input_tokens > 0
+        ? entry.input_tokens
+        : 0;
+      const flatCache = typeof entry.cache_read_tokens === 'number' && Number.isFinite(entry.cache_read_tokens) && entry.cache_read_tokens > 0
+        ? entry.cache_read_tokens
+        : 0;
+      const flatOut = extractOutputTokens(entry);
+      if (flatIn > 0 || flatCache > 0 || flatOut > 0) {
+        sumIn += flatIn;
+        sumCache += flatCache;
+        sumOut += flatOut;
+        usageStepCount += 1;
+        if (flatCache > maxHistoricalCache) {
+          maxHistoricalCache = flatCache;
+        }
+        const sIdx = Number.isFinite(entry.step_index) ? entry.step_index : usageStepCount;
+        if (entry.type === 'CHECKPOINT') {
+          lastCheckpointUsageIdx = sIdx;
+        } else if (flatIn > 0 || flatCache > 0) {
+          lastPlannerUsageIdx = sIdx;
+          latestContext = {
+            stepIndex: sIdx,
+            inputTokens: flatIn,
+            cacheReadTokens: flatCache,
+            outputTokens: flatOut,
+            used: flatIn + flatCache,
+          };
+        }
+      }
+    }
+
     const entryContent = typeof entry.content === 'string' ? entry.content : '';
     const isRateLimit = (
       deepFind(entry, 'RESOURCE_EXHAUSTED') !== undefined ||
@@ -319,9 +363,24 @@ export function parseTranscript(transcriptPath, options = {}) {
     });
   }
 
+  const liveUsage = usageStepCount > 0
+    ? {
+      session: {
+        inputTokens: sumIn,
+        outputTokens: sumOut,
+        cacheReadTokens: sumCache,
+        totalTokens: sumIn + sumOut + sumCache,
+        stepCount: usageStepCount,
+      },
+      latestContext,
+      postCompaction: lastCheckpointUsageIdx > lastPlannerUsageIdx,
+    }
+    : null;
+
   return {
     steps,
     usage,
+    liveUsage,
     maxHistoricalCache,
     imageExhausted,
     lastPlannerStep,

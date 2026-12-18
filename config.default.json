@@ -6,7 +6,7 @@
     "critical": "red"
   },
   "display": {
-    "singleLine": true,
+    "singleLine": false,
     "autoWrap": true,
     "justify": true,
     "separator": "space",

@@ -6,41 +6,39 @@
 
 ## 效果预览
 
-彻底告别繁杂的竖线 `│` 分隔；采用类 Knuth-Plass 动态规划均衡分行与左右贴边对齐，消除任意宽度下的尾行孤项与右侧大面积留白：
+彻底告别繁杂的竖线 `│` 分隔；采用**静动分层 + 左右双翼垂直对齐算法**，稳定信息居上、实时指标居下，每行保持最左端与最右端贴边对齐、中间留白清爽，并在 2 行 / 3 行下自动微调文案密度与翼内间距，让左右两侧边缘呈现规整的垂直观感：
 
 ```text
-# 桌面宽屏 (165 列 -> 单行两端对齐)
-󰉋 agy-statusline   main +42 -7  ✦ Gemini 4 Neon(XH)   AUTO      󰚩 135.2k  󱔐 120.4k/1M 12%  󱐋 115 tok/s  󰔟 TTFT 2.4s  ● Opus 5h 76% 3h25m  ● Gemini 5h 94% 4h5m
+# 桌面宽屏 (120 列 -> 2 行静动分层，左右双翼贴边且垂直对齐)
+󰉋 agy-statusline   main +42 -7  ✦ Gemini 4 Neon(XH)                               ● Opus 76% 3h25m  ● Gemini 94% 4h5m
+󱔐 Context 412.9k/512k 79%      󰚩 Tokens 73.9M                                       󱐋 Speed 159 tok/s      󰔟 TTFT 6.1s
 
-# 笔记本 / 分屏 (120 列 -> 均衡两行两端对齐)
-󰉋 agy-statusline   main +42 -7  ✦ Gemini 4 Neon(XH)   AUTO                                   󰚩 135.2k  󱔐 120.4k/1M 12%
-󱐋 115 tok/s  󰔟 TTFT 2.4s                                                    ● Opus 5h 76% 3h25m  ● Gemini 5h 94% 4h5m
+# 分屏 / 平板 (90 列 -> 3 行静动分层：静态 -> 额度 -> 实时动态)
+󰉋 agy-statusline   main +42 -7                                      ✦ Gemini 4 Neon(XH)
+● Opus 5h 76% 3h25m                                                 ● Gemini 5h 94% 4h5m
+󱔐 Ctx 412.9k/512k 79%   󰚩 73.9M                                     󱐋 159 tok/s   󰔟 6.1s
 
-# 手机横屏 / 平板 (90 列 -> 均衡两行两端对齐)
-󰉋 agy-statusline   main +42 -7  ✦ Gemini 4 Neon(XH)   AUTO     󰚩 135.2k  󱔐 120.4k/1M 12%
-󱐋 115 tok/s  󰔟 TTFT 2.4s                      ● Opus 5h 76% 3h25m  ● Gemini 5h 94% 4h5m
+# 手机竖屏 SSH (62 列 -> 3 行紧凑双翼贴边)
+󰉋 agy-statusline   main +42 -7          ✦ Gemini 4 Neon(XH)
+● Opus 5h 76% 3h25m                     ● Gemini 5h 94% 4h5m
+󱔐 Ctx 412.9k/512k 79%  󰚩 73.9M           󱐋 159 tok/s  󰔟 6.1s
 
-# 手机竖屏 SSH (62 列 -> 均衡三行两端对齐)
-󰉋 agy-statusline   main +42 -7    ✦ Gemini 4 Neon(XH)   AUTO
-󰚩 135.2k  󱔐 120.4k/1M 12%            󱐋 115 tok/s  󰔟 TTFT 2.4s
-● Opus 5h 76% 3h25m                      ● Gemini 5h 94% 4h5m
-
-# 极窄终端 (48 列 -> 均衡四行两端对齐)
+# 极窄终端 (48 列 -> 4 行自适应)
 󰉋 agy-statusline                  main +42 -7
-✦ Gemini 4 Neon(XH)   AUTO            󰚩 135.2k
-󱔐 120.4k/1M 12%       󱐋 115 tok/s  󰔟 TTFT 2.4s
+✦ Gemini 4 Neon(XH)
 ● Opus 5h 76% 3h25m       ● Gemini 5h 94% 4h5m
+󱔐 412.9k/512k 79% 󰚩 73.9M   󱐋 159 tok/s 󰔟 6.1s
 ```
 
 ## 核心特性
 
 - **零依赖、免配置开箱即用**：仅依赖 Node.js 内置模块（`node:*`），内置即最佳默认样式，无需额外配置文件，不发起外部网络请求。
-- **真实 `tok/s` 与 `TTFT` 遥测**：融合实时 `agent_state` 状态机、`cli.log` 尾部零拷贝 SSE 首包微秒时间戳与 `transcript.jsonl` 冷启动兜底，精确展示纯解码速率（`tok/s`）与首字响应延迟（`TTFT`）。
-- **均衡自动换行 + 两端贴边对齐**：根据 `agy` 实时传入的 `terminal_width`，先用动态规划求最少行数与最小留白方差，再将多条目行按身份/指标边界锚定到左右两端，手机 SSH 窄屏同样精致规整。
+- **实时用量、`tok/s` 与 `TTFT` 采集**：直读本地会话 SQLite WAL 元数据并辅以 `transcript.jsonl` / `cli.log` 兜底，实时采集累计 Token、当前 Context 占用、纯解码速率（`tok/s`）与精确首字响应时间（`TTFT`）。
+- **静动分层 + 左右双翼垂直对齐**：运行中不常变动的目录、分支、模型与额度固定在上层，高频跳动的 Context / Token / `tok/s` / `TTFT` 置于底层；每行严格保持最左端与最右端贴边对齐、中间一片干净留白，并在 2 行 / 3 行下通过文案变体与安全翼内间距自动拉齐左右双翼的垂直边界。
 - **精确终端视觉列宽**：完整剥离 CSI/OSC/DCS/ESC 转义序列，基于 `Intl.Segmenter` 按字素簇计算列宽，准确处理 Nerd Font（含 Supplementary PUA 代理对）、中日韩全角字符与 Emoji/VS16 组合。
 - **纯原生 `agy` 额度展示**：直接消费 `agy` 通过 `stdin` 传入的实时 `quota` 字段（优先 `Opus 5h` / `Gemini 5h`，缺失时自动回退周额度，并附轻量本地缓存兜底），使用形状+颜色双编码状态点（`●` / `◐` / `○`）兼顾色盲友好。
-- **智能 Git 与 Worktree 追踪**：非 Git 目录自动隐藏分支段，兼容刚 `git init` 无提交空仓库与 detached HEAD，按 `transcript.jsonl` 引用频次自动追踪活跃 worktree，支持 `diff --numstat` 及 `main...HEAD` / `master...HEAD` 回退统计。
-- **精致 256 色暗色层次**：默认无竖线留白韵律、暗底胶囊模式徽章（`AUTO` / `PLAN` / `YOLO` / `EDITS`），并优雅兼容 16 色、Unicode 与纯 ASCII 终端。
+- **实时 Git 与 Worktree 追踪**：非 Git 目录自动隐藏分支段，兼容刚 `git init` 无提交空仓库与 detached HEAD，按近期引用优先追踪活跃 worktree，实时统计已暂存、未暂存与新建未跟踪文本文件的 `+新增 -删除` 行数（含 `main...HEAD` / `master...HEAD` 回退）。
+- **精致 256 色暗色层次**：默认无竖线留白韵律、暗底胶囊特殊模式徽章（`PLAN` / `YOLO` / `EDITS`），并优雅兼容 16 色、Unicode 与纯 ASCII 终端。
 
 ## 一键安装与更新（macOS & Linux 全发行版）
 
@@ -113,7 +111,7 @@ curl -fsSL https://s.lesir.cc/agy-statusline | sh -s -- --dir ~/tools/agy-status
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `singleLine` | `true` | 宽屏单行、窄屏自动均衡换行；设为 `false` 固定按「身份 / 指标」两层排布 |
+| `singleLine` | `false` | 默认静动分层左右双翼对齐排布；设为 `true` 切回经典单行自动换行模式 |
 | `autoWrap` | `true` | 根据 `agy` 实时传入的 `terminal_width` 自动换行 |
 | `justify` | `true` | 多条目行左右贴边对齐，消除右侧大面积留白 |
 | `separator` | `"space"` | 段间分隔样式：`"space"`（默认无竖线）、`"dot"`（`·`）、`"pipe"`（`│`） |
@@ -124,7 +122,7 @@ curl -fsSL https://s.lesir.cc/agy-statusline | sh -s -- --dir ~/tools/agy-status
 | `showCurrentDir` | `true` | 显示当前目录名 |
 | `showGitBranch` | `true` | 显示 Git 分支与 `+新增 -删除` 行数（非 Git 目录自动隐藏） |
 | `showModel` | `true` | 显示精简模型名称（如 `Gemini 4 Neon(XH)`） |
-| `showMode` | `true` | 显示暗底胶囊模式徽章（`AUTO` / `PLAN` / `YOLO` / `EDITS`） |
+| `showMode` | `true` | 仅在特殊模式下显示暗底胶囊徽章（`PLAN` / `YOLO` / `EDITS`） |
 | `showSubagents` | `true` | 有运行中子智能体时显示数量 |
 | `showPlan` | `false` | 显示订阅套餐层级 |
 | `showUsername` | `false` | 显示用户名 |

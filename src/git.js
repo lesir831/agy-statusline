@@ -4,6 +4,10 @@ import path from 'node:path';
 
 const GIT_TIMEOUT_MS = 1500;
 const FALLBACK_GIT_PATHS = ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git'];
+const MAX_UNTRACKED_FILES = 200;
+const MAX_UNTRACKED_FILE_BYTES = 512 * 1024;
+const BINARY_SNIFF_BYTES = 8000;
+const RECENT_TRANSCRIPT_TAIL_CHARS = 32_768;
 
 let resolvedGitBin = 'git';
 
@@ -82,6 +86,50 @@ function sumNumstat(output) {
   return { added, deleted };
 }
 
+function countLinesInTextBuffer(buf) {
+  if (!buf || buf.length === 0) return 0;
+  const sniffLen = Math.min(buf.length, BINARY_SNIFF_BYTES);
+  for (let i = 0; i < sniffLen; i++) {
+    if (buf[i] === 0) return 0; // Binary file -> ignore just like git diff --numstat
+  }
+  let lines = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0x0a) lines += 1;
+  }
+  if (buf[buf.length - 1] !== 0x0a) {
+    lines += 1;
+  }
+  return lines;
+}
+
+function countUntrackedLines(repoRoot) {
+  let rawList = '';
+  try {
+    rawList = execGit(['ls-files', '--others', '--exclude-standard', '-z'], repoRoot);
+  } catch {
+    return 0;
+  }
+  if (!rawList) return 0;
+
+  let added = 0;
+  let scanned = 0;
+  for (const relPath of rawList.split('\0')) {
+    if (!relPath) continue;
+    if (scanned >= MAX_UNTRACKED_FILES) break;
+    scanned += 1;
+    const fullPath = path.join(repoRoot, relPath);
+    try {
+      const st = fs.lstatSync(fullPath);
+      if (!st.isFile() || st.size === 0 || st.size > MAX_UNTRACKED_FILE_BYTES) continue;
+      const buf = fs.readFileSync(fullPath);
+      added += countLinesInTextBuffer(buf);
+    } catch {
+      // Ignore unreadable or transiently removed files
+    }
+  }
+  return added;
+}
+
 function resolveActiveWorktree(cwd, transcriptContent) {
   if (!transcriptContent || typeof transcriptContent !== 'string') {
     return cwd;
@@ -102,22 +150,34 @@ function resolveActiveWorktree(cwd, transcriptContent) {
     }
 
     const realCwd = safeRealpath(cwd);
-    const cwdAliases = buildPathAliases(cwd, realCwd, cwd, realCwd);
-    let bestPath = cwd;
-    let bestCount = countTranscriptRefs(transcriptContent, cwdAliases);
+    const pickBest = (text) => {
+      const cwdAliases = buildPathAliases(cwd, realCwd, cwd, realCwd);
+      let bestPath = cwd;
+      let bestCount = countTranscriptRefs(text, cwdAliases);
 
-    for (const wtPath of wtPaths) {
-      const realWt = safeRealpath(wtPath);
-      if (realWt === realCwd) continue;
-      const aliases = buildPathAliases(wtPath, realWt, cwd, realCwd);
-      const count = countTranscriptRefs(transcriptContent, aliases);
-      if (count > bestCount) {
-        bestCount = count;
-        bestPath = wtPath;
+      for (const wtPath of wtPaths) {
+        const realWt = safeRealpath(wtPath);
+        if (realWt === realCwd) continue;
+        const aliases = buildPathAliases(wtPath, realWt, cwd, realCwd);
+        const count = countTranscriptRefs(text, aliases);
+        if (count > bestCount) {
+          bestCount = count;
+          bestPath = wtPath;
+        }
+      }
+      return { bestPath, bestCount };
+    };
+
+    // Prioritize recent transcript activity so switching worktrees mid-session updates immediately
+    if (transcriptContent.length > RECENT_TRANSCRIPT_TAIL_CHARS) {
+      const recent = pickBest(transcriptContent.slice(-RECENT_TRANSCRIPT_TAIL_CHARS));
+      if (recent.bestCount > 0) {
+        return recent.bestPath;
       }
     }
 
-    return bestCount > 0 ? bestPath : cwd;
+    const full = pickBest(transcriptContent);
+    return full.bestCount > 0 ? full.bestPath : cwd;
   } catch {
     return cwd;
   }
@@ -172,6 +232,14 @@ export function getGitInfo(cwd, transcriptContent = '') {
   }
 
   let gitDiff = sumNumstat(numstat);
+
+  // Include newly created untracked (non-ignored) text files for real-time +added detection
+  let repoRoot = gitCwd;
+  try {
+    const top = execGit(['rev-parse', '--show-toplevel'], gitCwd).trim();
+    if (top) repoRoot = top;
+  } catch {}
+  gitDiff.added += countUntrackedLines(repoRoot);
 
   if (gitDiff.added === 0 && gitDiff.deleted === 0 && branch !== 'main' && branch !== 'master') {
     for (const base of ['main', 'master']) {

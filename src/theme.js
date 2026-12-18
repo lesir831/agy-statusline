@@ -24,7 +24,6 @@ export const PALETTE_256 = {
   muted: '\x1b[38;5;243m',    // dim metadata slate
   faint: '\x1b[38;5;239m',    // ultra-subtle dot / track
   // Dark-tinted mode pills (subtle dark wash bg + luminous bold text)
-  pillAuto: '\x1b[48;5;58m\x1b[38;5;221m\x1b[1m',
   pillPlan: '\x1b[48;5;54m\x1b[38;5;183m\x1b[1m',
   pillYolo: '\x1b[48;5;52m\x1b[38;5;210m\x1b[1m',
   pillEdits: '\x1b[48;5;23m\x1b[38;5;117m\x1b[1m',
@@ -147,7 +146,6 @@ export function resolveTheme(config = {}, unicode) {
     subtext: use256 ? PALETTE_256.subtext : gray,
     muted: use256 ? PALETTE_256.muted : gray,
     faint: use256 ? PALETTE_256.faint : gray,
-    pillAuto: use256 ? PALETTE_256.pillAuto : `${yellow}${bold}`,
     pillPlan: use256 ? PALETTE_256.pillPlan : `${magenta}${bold}`,
     pillYolo: use256 ? PALETTE_256.pillYolo : `${red}${bold}`,
     pillEdits: use256 ? PALETTE_256.pillEdits : `${cyan}${bold}`,
